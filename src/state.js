@@ -52,7 +52,12 @@ async function getMacro() {
     title: e.title, country: e.country, impact: e.impact,
     ts: Date.parse(e.date), forecast: e.forecast || '', previous: e.previous || '', actual: e.actual || '',
   })).filter((e) => !isNaN(e.ts));
-  const events = norm(await api('https://nfs.faireconomy.media/ff_calendar_thisweek.json'));
+  // v6.1.25: one attempt, not three — the calendar is dead from the Worker
+  // on (apparently) every tick (macro null in all sampled Dec 3–4 states),
+  // and each retry burns a subrequest from the same 50-budget that killed
+  // the Dec 4 21:00 flagship. A null macro only drops the watcher + the
+  // macro section of the prompt, which is already the status quo.
+  const events = norm(await api('https://nfs.faireconomy.media/ff_calendar_thisweek.json', {}, 1));
   if (!events.length) return null;
   const nextWeek = norm(await safe('macro nextweek', () => api('https://nfs.faireconomy.media/ff_calendar_nextweek.json')) || []);
   const now = Date.now();

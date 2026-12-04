@@ -3,6 +3,15 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.25] — 2026-12-04
+
+### Fixed — the Dec 4 21:00 flagship died on the 50-subrequest cap (owner order: fix it completely tonight)
+- **Root cause — a retry storm on a dead endpoint.** `flagship:lastRejected` (ts 1796405451803 = Dec 4 21:00:51 Tehran) shows all 6 providers × 2 attempts failed with "Too many subrequests by single Worker invocation" — no draft was ever produced. The CRON_PRICE tick builds one shared market state before the flagship AI step, and `getBinanceFutures` called `fapi.binance.com` (3 endpoints × 3 symbols × 3 retries = 27 fetches) even though fapi returns 451 (geo-block) from the Worker on every tick. With Deribit (6 fetches) and the macro calendar (3) also failing that tick, the state build had spent ~48 of the free plan's 50 subrequests before the AI step started. The 13:00 tick squeaked under; 21:00 did not. (v6.1.24 fixed the 13:00 causes — invented levels, starved retry, raw floats — but the AI step never got a single fetch through at 21:00, so none of that could help. The same storm also killed the bundle Futures post: 6 symbols × 9 attempts = 54 fetches in one invocation, past the cap before the CoinGecko fallback could run.)
+- **`getBinanceFutures` no longer calls fapi at all.** Funding and OI come straight from the cached CoinGecko `/derivatives` row (one fetch per tick, shared by every symbol; proven live: funding 0.83% in the 21:00 state, OI $6.24B in the 19:32 AI post). L/S has no CoinGecko equivalent and stays null — it was null on every tick anyway, because fapi never answered. Pre-AI subrequests drop ~47 → ~20, leaving large headroom for the AI chain (≤12 fetches across both attempts) and retries.
+- **Macro calendar: one attempt, not three.** `nfs.faireconomy.media` is dead from the Worker on (apparently) every tick (macro null in all sampled Dec 3–4 states); each retry burned a subrequest from the same budget. A null macro only drops the watcher + the macro section of the prompt, which is already the status quo.
+- **Regression guards.** A new test replays the Dec 4 21:00 shape (Deribit + macro dead) and asserts the state build uses ≤ 25 fetches with zero fapi calls, and that funding still comes from CoinGecko; the futures test now asserts fapi is never fetched. Chain order, cron patterns and validator strictness unchanged.
+- Tests: 81/81 green + 1 new (subrequest budget).
+
 ## [6.1.24] — 2026-12-04
 
 ### Fixed — flagship complete fix (owner order Dec 1: «fix ALL of it so no error remains»)
