@@ -120,10 +120,13 @@ async function dedupSend(env, type, fn) {
     }
     
     const result = await fn();
-    
-    await env.ALERTS_KV.put(key, now.toString(), { expirationTtl: 900 });
+
+    // Stamp only a real send: a silent skip (no data, failed validation)
+    // used to lock the product out for 10 min, so a manual /admin retry
+    // right after a failed flagship hit "dedup blocked" and did nothing.
+    if (result) await env.ALERTS_KV.put(key, now.toString(), { expirationTtl: 900 });
     await env.ALERTS_KV.delete(lockKey);
-    
+
     return result;
   } catch (e) {
     console.log(`[DEDUP] Error for ${type}: ${e.message}`);

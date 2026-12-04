@@ -271,7 +271,7 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   if (text) return await geminiResult(text);
 
   // STEP 2: Workers AI Qwen3.8 27B — same platform, cannot geo-block.
-  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, Math.min(25000, remain())) : null;
+  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, Math.min(15000, remain())) : null;
   if (wai) return await accept(wai, 'Workers AI');
 
   // STEP 3: Groq Llama 3.3 70B — separate infra, ~280 tok/s.
@@ -321,7 +321,7 @@ async function tryWorkersAI(env, prompt, raw, timeoutMs) {
   try {
     console.log('[AI] Trying Workers AI: Qwen3.8 27B...');
     const data = await Promise.race([
-      env.AI.run(WAI_MODEL, { messages: [{ role: 'user', content: `/no_think\n${prompt}` }], max_tokens: 4096, temperature: 0.3 }),
+      env.AI.run(WAI_MODEL, { messages: [{ role: 'user', content: `/no_think\n${prompt}` }], max_tokens: 2048, temperature: 0.3 }),
       new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs)),
     ]);
     const text = data?.response ?? data?.result?.response ?? null;
@@ -613,15 +613,21 @@ function stateDigest(s) {
   const eth = s.prices.find((c) => c.id === 'ethereum') || {};
   const lines = [];
   lines.push(`REGIME: ${s.regime.label} (score ${s.regime.score}/100) — drivers: ${s.regime.reasons.join('; ')}`);
-  lines.push(`BTC $${btc.current_price} (24h ${btc.price_change_percentage_24h}%, 7d ${btc.price_change_percentage_7d_in_currency}%) · ETH $${eth.current_price} (24h ${eth.price_change_percentage_24h}%)`);
+  lines.push(`BTC $${fmt.price(btc.current_price)} (24h ${fmt.pct(btc.price_change_percentage_24h)}, 7d ${fmt.pct(btc.price_change_percentage_7d_in_currency)}) · ETH $${fmt.price(eth.current_price)} (24h ${fmt.pct(eth.price_change_percentage_24h)})`);
+  // The range bounds are already in the validator's corpus (s._levels) but
+  // were never printed here, so the model could not see them and invented
+  // levels like $48k/$63k that the validator then rejected (Dec 1 + Dec 4).
+  const lv = s._levels;
+  if (lv) lines.push(`Range 24h: $${fmt.price(lv.l24)} – $${fmt.price(lv.h24)} · Range 7d: $${fmt.price(lv.l7)} – $${fmt.price(lv.h7)}`);
   const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
-  lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green · Best ${sorted[0]?.id} ${sorted[0]?.price_change_percentage_24h}% · Weakest ${sorted[sorted.length - 1]?.id} ${sorted[sorted.length - 1]?.price_change_percentage_24h}%`);
-  lines.push(`Dominance ${s.global.btcDominance}% · Market cap $${s.global.marketCap} · Volume 24h $${s.global.volume24h}`);
+  lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green · Best ${sorted[0]?.id} ${fmt.pct(sorted[0]?.price_change_percentage_24h)} · Weakest ${sorted[sorted.length - 1]?.id} ${fmt.pct(sorted[sorted.length - 1]?.price_change_percentage_24h)}`);
+  lines.push(`Dominance ${Number(s.global.btcDominance || 0).toFixed(1)}% · Market cap ${fmt.cap(s.global.marketCap)} · Volume 24h ${fmt.vol(s.global.volume24h)}`);
   lines.push(`Fear & Greed ${s.fearGreed.now} (yesterday ${s.fearGreed.yday})`);
   const d = s.derivatives || {};
-  lines.push(`Derivatives: funding BTC ${d.fundingBtc}% / ETH ${d.fundingEth}% / SOL ${d.fundingSol}% · Deribit OI $${d.oiUsd} (Δ ${d.oiDeltaPct}%) · DVOL ${d.dvol}`);
-  if (s.onchain) lines.push(`On-chain: fast fee ${s.onchain.feeFast} sat/vB · hashrate ${s.onchain.hashrateEHs} EH/s`);
-  if (s.defi) lines.push(`Liquidity: DeFi TVL $${s.defi.tvl}` + (s.defi.stableSupply != null ? ` · stablecoin supply $${s.defi.stableSupply} (7d ${s.defi.stableDelta7dPct}%)` : ''));
+  const f = (v) => (v != null ? fmt.pct(v) : '—');
+  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Deribit OI ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${fmt.pct(d.oiDeltaPct)})` : ''} · DVOL ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
+  if (s.onchain) lines.push(`On-chain: fast fee ${s.onchain.feeFast ?? '—'} sat/vB · hashrate ${s.onchain.hashrateEHs != null ? Number(s.onchain.hashrateEHs).toFixed(1) : '—'} EH/s`);
+  if (s.defi) lines.push(`Liquidity: DeFi TVL ${fmt.cap(s.defi.tvl)}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${fmt.pct(s.defi.stableDelta7dPct)})` : ''));
   if (s.macro?.nextHighImpact) { const e = s.macro.nextHighImpact; lines.push(`Next high-impact macro: ${e.title} (${e.country}) at ${new Date(e.ts).toISOString()} · forecast ${e.forecast || '—'} · previous ${e.previous || '—'}`); }
   if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, 4).map((n) => `[${n.src}] ${n.title}`).join(' | '));
   return lines.join('\n');
@@ -658,7 +664,7 @@ Exactly 3 ranked drivers, one Persian line each, most important first, in this f
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
-Level: a BTC price level from the DATA, or NONE
+Level: a BTC price level from the DATA — the current price, the 24h range or the 7d range — or NONE
 Side: ABOVE, BELOW or NONE
 Text: (in Persian) the trigger (a level or scheduled event from the DATA) → the likely path if it fires.
 ===SCENARIO:BULL===
@@ -696,7 +702,7 @@ Exactly 3 ranked drivers, one line each, most important first, in this form:
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
-Level: a BTC price level from the DATA, or NONE
+Level: a BTC price level from the DATA — the current price, the 24h range or the 7d range — or NONE
 Side: ABOVE, BELOW or NONE
 Text: the trigger (a level or scheduled event from the DATA) → the likely path if it fires.
 ===SCENARIO:BULL===
@@ -858,6 +864,9 @@ function parseFlagship(text) {
 
 function validateFlagship(text, s, lang = 'en') {
   const errors = [];
+  // Dec 2 21:00: the Persian summary printed «اتریش» (Austria) — a typo
+  // no reader can parse as a market term. Reject the draft, don't ship it.
+  if (text.includes('اتریش')) errors.push("persian typo: 'اتریش' must never appear");
   const p = parseFlagship(text);
   const required = lang === 'fa' ? FLAGSHIP_SECTIONS.filter((x) => x !== 'PERSIAN') : FLAGSHIP_SECTIONS;
   for (const sec of required) if (!p._sections.includes(sec) && sec !== 'SCENARIOS') errors.push(`missing section ${sec}`);
@@ -870,6 +879,11 @@ function validateFlagship(text, s, lang = 'en') {
     if (sc.level != null && !['ABOVE', 'BELOW'].includes(sc.side) && sc.lean !== 'FLAT') errors.push(`${sc.kind}: level without side`);
   }
   if (!p.invalidation) errors.push('missing invalidation line');
+  // Dec 3 + Dec 4 drafts set BULL and BEAR to the SAME level (the current
+  // price), so both scenarios "trigger" at once and neither means anything.
+  const bull = p.scenarios.find((sc) => sc.kind === 'BULL');
+  const bear = p.scenarios.find((sc) => sc.kind === 'BEAR');
+  if (bull?.level != null && bear?.level != null && bull.level === bear.level) errors.push('bull and bear levels must differ');
   if (lang !== 'fa') {
     if (!/[؀-ۿ]/.test(p.persian)) errors.push('persian summary missing');
     for (const f of ['حکم', 'سطوح', 'سناریو', 'مراقبت']) if (!p.persian.includes(f)) errors.push(`persian summary missing field ${f}`);

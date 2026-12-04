@@ -1090,15 +1090,23 @@ test('v6.1.11 CPU diet: AI prompt omits the stablecoin segment when it is null (
       { id: 'ethereum', current_price: 2500, price_change_percentage_24h: -1, price_change_percentage_7d_in_currency: 3, price_change_percentage_30d_in_currency: 0, total_volume: 5e8, market_cap: 3e11 },
     ],
     regime: { label: 'RANGE', score: 52, reasons: ['BTC 7d -2.0%'] },
-    global: { btcDominance: 60, marketCap: 2.6e12, volume24h: 5e10 },
+    global: { btcDominance: 60.04, marketCap: 2.6e12, volume24h: 5e10 },
     fearGreed: { now: 37, yday: 30 },
     derivatives: { fundingBtc: 0.01, fundingEth: 0.01, fundingSol: 0.01, oiUsd: 1e10, oiDeltaPct: 1, dvol: 40 },
-    onchain: null, defi: { tvl: 150, stableSupply: null, stableDelta7dPct: null },
+    onchain: null, defi: { tvl: 150e9, stableSupply: null, stableDelta7dPct: null },
     macro: null, news: [],
+    _levels: { h24: 78500, l24: 77200, h7: 81500, l7: 76800 },
   };
   const d = stateDigest(s);
-  assert.ok(d.includes('DeFi TVL $150'), 'TVL still in the prompt');
+  assert.ok(d.includes('DeFi TVL $150.00B'), 'TVL still in the prompt');
   assert.ok(!d.includes('null'), 'no literal null may reach the AI prompt');
+  // v6.1.24 (RC1+RC3): the digest prints rounded figures only — the model
+  // used to copy raw floats ($1929621320598.61, -9.91412%) verbatim — and
+  // the 24h/7d range bounds the validator already accepts.
+  assert.ok(d.includes('BTC $78,000 (24h +1.50%, 7d -2.00%)'), 'BTC line rounded');
+  assert.ok(d.includes('Range 24h: $77,200 – $78,500 · Range 7d: $76,800 – $81,500'), 'range bounds printed for the model');
+  assert.ok(d.includes('Market cap $2.60T'), 'market cap rounded');
+  assert.ok(!/\$\d{10,}/.test(d), 'no raw 10+ digit figure may reach the prompt');
 });
 
 test('v6.1.11 CPU diet: sendRich builds the classic fallback only when rich fails', async () => {
@@ -1553,5 +1561,137 @@ test('v6.1.23 flagship: a successful flagship writes the pre-send attempt record
     assert.ok(att && att.ok === true, 'pre-send attempt record exists');
     assert.equal(att.attempt, 1, 'attempt 1 passed, so no retry ran');
     assert.equal(att.source, 'Nemotron', 'record names the serving provider');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.24 validator: bull and bear sharing one level is rejected (Dec 3 + Dec 4)', async () => {
+  const { validateFlagship } = await import('../src/ai.js');
+  const s = v6State();
+  const sameLevel = flagshipDraft.replace('Level: 76800', 'Level: 81500');
+  const v = validateFlagship(sameLevel, s);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => e.includes('bull and bear levels must differ')), v.errors.join('; '));
+});
+
+test('v6.1.24 validator: the Persian typo «اتریش» is rejected (Dec 2 21:00)', async () => {
+  const { validateFlagship } = await import('../src/ai.js');
+  const s = v6State();
+  const typo = flagshipDraft.replace('حکم: بیت‌کوین', 'حکم: اتریش بیت‌کوین');
+  const v = validateFlagship(typo, s);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => e.includes('اتریش')), v.errors.join('; '));
+});
+
+test('v6.1.24 prompt: range levels are grounded and printed for the model (RC1)', async () => {
+  const { buildFlagshipPrompt, validateGrounded } = await import('../src/ai.js');
+  const s = v6State();
+  const p = buildFlagshipPrompt(s);
+  assert.ok(p.includes('Range 24h: $77,200 – $78,500 · Range 7d: $76,800 – $81,500'), 'ranges in the DATA block');
+  assert.ok(p.includes('the current price, the 24h range or the 7d range'), 'Level instruction names the ranges');
+  assert.ok(validateGrounded('A break above the $78,500 24h high', s).ok, '24h high is grounded');
+  assert.equal(validateGrounded('BTC will bounce from the $48,000 support zone', s).ok, false, 'the Dec 4 invented $48k still fails');
+});
+
+test('v6.1.24 digest: null derivatives render as —, never null', async () => {
+  const { stateDigest } = await import('../src/ai.js');
+  const s = v6State();
+  s.derivatives = { fundingBtc: null, fundingEth: null, fundingSol: null, oiUsd: null, oiDeltaPct: null, dvol: null };
+  s.onchain = null;
+  delete s._levels;
+  const d = stateDigest(s);
+  assert.ok(!d.includes('null'), 'no literal null may reach the AI prompt');
+  assert.ok(d.includes('Derivatives: funding BTC — / ETH — / SOL — · Deribit OI — · DVOL —'), d);
+  assert.ok(!d.includes('Range 24h'), 'no range line without levels');
+});
+
+test('v6.1.24 futures: CoinGecko /derivatives fills funding + OI when fapi is 451', async () => {
+  const { getBinanceFutures } = await import('../src/data.js');
+  const realFetch = globalThis.fetch;
+  const cgRows = [
+    { market: 'Binance (Futures)', symbol: 'BTCUSDT', contract_type: 'perpetual', funding_rate: 0.00795, open_interest: 6304106634.15 },
+    { market: 'Binance (Futures)', symbol: 'ETHUSDT', contract_type: 'perpetual', funding_rate: 0.0047, open_interest: 4275519243.26 },
+    { market: 'Bybit', symbol: 'BTCUSDT', contract_type: 'perpetual', funding_rate: 0.01, open_interest: 1 },
+  ];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('fapi.binance.com')) return httpRes(451, { code: 0, msg: 'Unavailable For Legal Reasons' });
+    if (u.includes('api.coingecko.com/api/v3/derivatives')) return httpRes(200, cgRows);
+    throw new Error(`unexpected fetch: ${u}`);
+  };
+  try {
+    const btc = await getBinanceFutures('BTCUSDT', { COINGECKO_API_KEY: 'demo-key' });
+    assert.ok(Math.abs(btc.fundingRate - 0.795) < 1e-9, `funding ${btc.fundingRate}`);
+    assert.equal(btc.openInterest, 6304106634.15);
+    assert.equal(btc.longShortRatio, null, 'L/S has no CoinGecko equivalent');
+    const eth = await getBinanceFutures('ETHUSDT', { COINGECKO_API_KEY: 'demo-key' });
+    assert.ok(Math.abs(eth.fundingRate - 0.47) < 1e-9, `funding ${eth.fundingRate}`);
+    assert.equal(eth.openInterest, 4275519243.26);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.24 deribit: a failing volatility call no longer kills the OI', async () => {
+  const { buildMarketState } = await import('../src/state.js');
+  const coins = senderCoins();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('deribit.com/api/v2/public/ticker')) return httpRes(200, { result: { open_interest: 919989780 } });
+    if (u.includes('get_volatility_index_data')) throw new Error('dvol dead');
+    return httpRes(200, stateDataRoute(u, coins));
+  };
+  try {
+    const s = await buildMarketState({ COINGECKO_API_KEY: 'x', ALERTS_KV: kvStub() }, null);
+    assert.equal(s.derivatives.oiUsd, 919989780, 'ticker OI survives the dvol failure');
+    assert.equal(s.derivatives.dvol, null, 'DVOL is honestly null, not a crash');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.24 dedup: a falsy result does not stamp, a truthy one does', async () => {
+  const { dedupSend, DEDUP_SKIPPED } = await import('../src/store.js');
+  const kv = makeKVStub();
+  const env = { ALERTS_KV: kv };
+  let runs = 0;
+  const failing = async () => { runs++; return undefined; };
+  await dedupSend(env, 'flagship', failing);
+  await dedupSend(env, 'flagship', failing);
+  assert.equal(runs, 2, 'a failed flagship must not block an immediate manual retry');
+  const succeeding = async () => { runs++; return { result: { message_id: 1 } }; };
+  await dedupSend(env, 'flagship', succeeding);
+  assert.equal(await dedupSend(env, 'flagship', succeeding), DEDUP_SKIPPED, 'a real send still locks for 10 min');
+  assert.equal(runs, 3);
+});
+
+test('v6.1.24 flagship: the retry runs after an attempt-1 rejection and posts (Dec 4 13:00 shape)', async () => {
+  const { sendChannelFlagship } = await import('../src/senders.js');
+  const coins = senderCoins();
+  const kv = makeKVStub();
+  const tg = [];
+  let orCalls = 0;
+  const truncDraft = flagshipE2EDraft.split('===INVALIDATION===')[0].trim();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.includes('getStickerSet')) return httpRes(200, { ok: true, result: { name: 'TradeAgentIVstickers', stickers: [] } });
+    if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
+    if (u.includes('generativelanguage.googleapis.com')) return httpRes(400, {});
+    if (u.includes('openrouter.ai')) {
+      orCalls++;
+      // Attempt 1: truncated draft (the Dec 4 shape) → rejected.
+      // Attempt 2 (Nemotron skipped): a full draft from the next provider.
+      const content = orCalls === 1 ? truncDraft : flagshipE2EDraft;
+      return httpRes(200, { choices: [{ message: { content }, finish_reason: 'stop' }] });
+    }
+    return httpRes(200, stateDataRoute(u, coins));
+  };
+  try {
+    const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', ALERTS_KV: kv, GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o', COINGECKO_API_KEY: 'test' };
+    await sendChannelFlagship(env);
+    assert.ok(orCalls >= 2, 'the retry actually ran');
+    assert.ok(JSON.stringify(tg.slice(1)).includes('orderly tape'), 'the retry draft posts to the channel');
+    const att = JSON.parse(await kv.get('flagship:lastAttempt'));
+    assert.ok(att && att.ok === true, 'attempt record is success');
+    assert.equal(att.attempt, 2, 'the post came from attempt 2');
+    const rej = JSON.parse(await kv.get('flagship:lastRejected'));
+    assert.ok(rej && rej.attempt === 1, 'the attempt-1 rejection record survives');
   } finally { globalThis.fetch = realFetch; }
 });

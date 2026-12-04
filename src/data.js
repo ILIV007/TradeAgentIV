@@ -227,19 +227,47 @@ async function getMarketChart(coinId, days, env) {
   } catch (e) { console.error(`[API] Chart ${coinId} fail:`, e.message); return 0; }
 }
 
-async function getBinanceFutures(symbol) {
+async function getBinanceFutures(symbol, env = null) {
   try {
     const [funding, oi, ls] = await Promise.all([
       api(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`).catch(() => null),
       api(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol}`).catch(() => null),
       api(`https://fapi.binance.com/fapi/v1/globalLongShortAccountRatio?symbol=${symbol}&period=1d&limit=1`).catch(() => null),
     ]);
-    return {
+    const out = {
       fundingRate: funding ? parseFloat(funding.lastFundingRate) * 100 : null,
       openInterest: oi ? parseFloat(oi.openInterest) : null,
       longShortRatio: ls && ls[0] ? parseFloat(ls[0].longShortRatio) : null,
     };
+    // fapi.binance.com returns 451 (geo-block) from the Worker, so funding
+    // and OI were null on every tick. CoinGecko /derivatives (free Demo,
+    // same key) lists the same Binance Futures rows — funding_rate as a
+    // fraction, open_interest in USD — so fill whatever Binance missed.
+    // L/S has no CoinGecko equivalent and stays null.
+    if (out.fundingRate == null || out.openInterest == null) {
+      const row = await getCgDerivativeRow(env, symbol);
+      if (row) {
+        if (out.fundingRate == null && row.funding_rate != null) out.fundingRate = parseFloat(row.funding_rate) * 100;
+        if (out.openInterest == null && row.open_interest != null) out.openInterest = parseFloat(row.open_interest);
+      }
+    }
+    return out;
   } catch (e) { console.error('[API] Futures fail:', e.message); return {}; }
+}
+
+// One cached /derivatives fetch serves every symbol on the tick: the list
+// is ordered by volume, so BTC/ETH/SOL/XRP/DOGE Binance perps are on page 1.
+let cgDerivCache = { ts: 0, rows: null };
+async function getCgDerivativeRow(env, symbol) {
+  try {
+    if (!cgDerivCache.rows || Date.now() - cgDerivCache.ts > 300000) {
+      const key = env?.COINGECKO_API_KEY;
+      const rows = await api(`${COINGECKO_BASE}/derivatives?per_page=100&page=1`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1);
+      if (!Array.isArray(rows)) return null;
+      cgDerivCache = { ts: Date.now(), rows };
+    }
+    return cgDerivCache.rows.find((r) => r.market === 'Binance (Futures)' && r.symbol === symbol && r.contract_type === 'perpetual') || null;
+  } catch (e) { console.error('[API] CG derivatives fallback fail:', e.message); return null; }
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
