@@ -228,36 +228,35 @@ async function getMarketChart(coinId, days, env) {
 }
 
 async function getBinanceFutures(symbol, env = null) {
+  // v6.1.25: fapi.binance.com is no longer called at all. It returns 451
+  // (geo-block) from the Worker on every tick, and each symbol burned 9
+  // subrequests (3 endpoints x 3 retries) before the CoinGecko fallback
+  // ran — 27 per state build, 54 per futures post. On 2026-12-04 21:00
+  // the state build had already spent ~48 of the free plan's 50-subrequest
+  // budget before the flagship AI step, so all 6 providers failed with
+  // "Too many subrequests" and the slot posted bundle-only. Funding and OI
+  // now come straight from the cached CoinGecko /derivatives row (one
+  // fetch per tick, shared by every symbol). L/S has no CoinGecko
+  // equivalent and stays null — it was null on every tick anyway, because
+  // fapi never answered.
   try {
-    const [funding, oi, ls] = await Promise.all([
-      api(`https://fapi.binance.com/fapi/v1/premiumIndex?symbol=${symbol}`).catch(() => null),
-      api(`https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol}`).catch(() => null),
-      api(`https://fapi.binance.com/fapi/v1/globalLongShortAccountRatio?symbol=${symbol}&period=1d&limit=1`).catch(() => null),
-    ]);
-    const out = {
-      fundingRate: funding ? parseFloat(funding.lastFundingRate) * 100 : null,
-      openInterest: oi ? parseFloat(oi.openInterest) : null,
-      longShortRatio: ls && ls[0] ? parseFloat(ls[0].longShortRatio) : null,
+    const row = await getCgDerivativeRow(env, symbol);
+    return {
+      fundingRate: row?.funding_rate != null ? parseFloat(row.funding_rate) * 100 : null,
+      openInterest: row?.open_interest != null ? parseFloat(row.open_interest) : null,
+      longShortRatio: null,
     };
-    // fapi.binance.com returns 451 (geo-block) from the Worker, so funding
-    // and OI were null on every tick. CoinGecko /derivatives (free Demo,
-    // same key) lists the same Binance Futures rows — funding_rate as a
-    // fraction, open_interest in USD — so fill whatever Binance missed.
-    // L/S has no CoinGecko equivalent and stays null.
-    if (out.fundingRate == null || out.openInterest == null) {
-      const row = await getCgDerivativeRow(env, symbol);
-      if (row) {
-        if (out.fundingRate == null && row.funding_rate != null) out.fundingRate = parseFloat(row.funding_rate) * 100;
-        if (out.openInterest == null && row.open_interest != null) out.openInterest = parseFloat(row.open_interest);
-      }
-    }
-    return out;
-  } catch (e) { console.error('[API] Futures fail:', e.message); return {}; }
+  } catch (e) { console.error('[API] Futures fail:', e.message); return { fundingRate: null, openInterest: null, longShortRatio: null }; }
 }
 
 // One cached /derivatives fetch serves every symbol on the tick: the list
 // is ordered by volume, so BTC/ETH/SOL/XRP/DOGE Binance perps are on page 1.
 let cgDerivCache = { ts: 0, rows: null };
+// Test-only: drop the cached /derivatives rows so the next call fetches
+// fresh. The cache is module-level and shared across tests in one process —
+// without this, a test that mocks an EMPTY derivatives list (v6.1.14
+// futures) would see rows cached by an earlier test and pass wrongly.
+function __resetCgDerivCache() { cgDerivCache = { ts: 0, rows: null }; }
 async function getCgDerivativeRow(env, symbol) {
   try {
     if (!cgDerivCache.rows || Date.now() - cgDerivCache.ts > 300000) {
@@ -328,4 +327,4 @@ async function getFearGreed() {
   }
 }
 
-export { calculateEmotionState, api, getCoinsCG, getCoinsCMC, getCoinsBinance, missingCoinIds, getCoins, getTopGainersLosersBinance, getTopGainersLosersCG, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, getGlobal, getTrending, getFearGreed };
+export { calculateEmotionState, api, getCoinsCG, getCoinsCMC, getCoinsBinance, missingCoinIds, getCoins, getTopGainersLosersBinance, getTopGainersLosersCG, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, getGlobal, getTrending, getFearGreed, __resetCgDerivCache };

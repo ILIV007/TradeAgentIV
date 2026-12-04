@@ -173,6 +173,17 @@ test('regime engine: risk-on, capitulation and squeeze are computational', async
   assert.equal(sq.label, 'SQUEEZE_RISK');
 });
 
+// v6.1.25: the single canonical CoinGecko /derivatives fixture — every mock
+// that serves it returns these rows, so the per-tick derivatives cache
+// (module-level, shared across tests in this process) can never serve a
+// stale different value to a later test.
+const cgDerivRows = [
+  { market: 'Binance (Futures)', symbol: 'BTCUSDT', contract_type: 'perpetual', funding_rate: 0.00795, open_interest: 6304106634.15 },
+  { market: 'Binance (Futures)', symbol: 'ETHUSDT', contract_type: 'perpetual', funding_rate: 0.0047, open_interest: 4275519243.26 },
+  { market: 'Binance (Futures)', symbol: 'SOLUSDT', contract_type: 'perpetual', funding_rate: 0.0006, open_interest: 891234567.89 },
+  { market: 'Bybit', symbol: 'BTCUSDT', contract_type: 'perpetual', funding_rate: 0.01, open_interest: 1 },
+];
+
 test('market state assembles all sources and survives dead ones', async () => {
   const realFetch = globalThis.fetch;
   const coins = Object.keys(COINS).map((id, i) => ({ id, current_price: 100 + i, price_change_percentage_24h: 1, price_change_percentage_7d_in_currency: 2, price_change_percentage_30d_in_currency: 3, total_volume: 10, market_cap: 10 }));
@@ -183,9 +194,7 @@ test('market state assembles all sources and survives dead ones', async () => {
     if (u.includes('/global')) return { data: { total_market_cap: { usd: 3e12 }, total_volume: { usd: 1e11 }, market_cap_percentage: { btc: 57.5 } } };
     if (u.includes('market_chart')) return { prices: Array.from({ length: 50 }, (_, i) => [i, 100 + i]) };
     if (u.includes('alternative.me')) return { data: [{ value: '60', value_classification: 'Greed' }, { value: '55', value_classification: 'Greed' }] };
-    if (u.includes('fapi.binance.com/fapi/v1/premiumIndex')) return { lastFundingRate: '0.0002' };
-    if (u.includes('openInterest')) return { openInterest: '1000' };
-    if (u.includes('globalLongShortAccountRatio')) return [{ longShortRatio: '1.2' }];
+    if (u.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
     if (u.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
     if (u.includes('stablecoins.llama.fi')) return { peggedAssets: [{ circulating: { peggedUSD: 200 }, circulatingPrevWeek: { peggedUSD: 190 } }] };
     if (u.includes('faireconomy')) return [];
@@ -202,7 +211,7 @@ test('market state assembles all sources and survives dead ones', async () => {
     assert.equal(s.fearGreed.now, 60);
     assert.equal(s.fearGreed.yday, 55);
     assert.equal(s.global.btcDominance, 57.5);
-    assert.equal(s.derivatives.fundingBtc, 0.02);
+    assert.ok(Math.abs(s.derivatives.fundingBtc - 0.795) < 1e-9, `funding comes from CoinGecko /derivatives: ${s.derivatives.fundingBtc}`);
     assert.equal(s.derivatives.oiUsd, null); // deribit dead → fail-soft
     assert.ok(s.onchain && s.onchain.feeFast === null && s.onchain.hashrateEHs === null); // dead source degrades to null fields
     assert.equal(s.defi.tvl, 150);
@@ -460,9 +469,7 @@ function legacyDataRoute(u) {
     { symbol: 'ETHUSDT', lastPrice: '2500', priceChangePercent: '-3', quoteVolume: '400000000' },
   ]);
   if (u.includes('alternative.me')) return httpRes(200, { data: [{ value: '37', value_classification: 'Fear' }] });
-  if (u.includes('premiumIndex')) return httpRes(200, { lastFundingRate: '0.0001' });
-  if (u.includes('openInterest')) return httpRes(200, { openInterest: '1000' });
-  if (u.includes('globalLongShortAccountRatio')) return httpRes(200, [{ longShortRatio: '1.1' }]);
+  if (u.includes('api.coingecko.com/api/v3/derivatives')) return httpRes(200, cgDerivRows);
   return httpRes(200, {});
 }
 
@@ -536,9 +543,7 @@ test('v6.1.3 flagship: validation failure notify carries the validation errors',
       if (x.includes('/global')) return { data: { total_market_cap: { usd: 3e12 }, total_volume: { usd: 1e11 }, market_cap_percentage: { btc: 57.5 } } };
       if (x.includes('market_chart')) return { prices: Array.from({ length: 50 }, (_, i) => [i, 100 + i]) };
       if (x.includes('alternative.me')) return { data: [{ value: '60', value_classification: 'Greed' }, { value: '55', value_classification: 'Greed' }] };
-      if (x.includes('fapi.binance.com/fapi/v1/premiumIndex')) return { lastFundingRate: '0.0002' };
-      if (x.includes('openInterest')) return { openInterest: '1000' };
-      if (x.includes('globalLongShortAccountRatio')) return [{ longShortRatio: '1.2' }];
+      if (x.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
       if (x.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
       if (x.includes('stablecoins.llama.fi')) return { peggedAssets: [{ circulating: { peggedUSD: 200 }, circulatingPrevWeek: { peggedUSD: 190 } }] };
       if (x.includes('faireconomy')) return [];
@@ -598,9 +603,7 @@ function stateDataRoute(u, coins) {
   if (u.includes('/global')) return { data: { total_market_cap: { usd: 3e12 }, total_volume: { usd: 1e11 }, market_cap_percentage: { btc: 57.5 } } };
   if (u.includes('market_chart')) return { prices: Array.from({ length: 50 }, (_, i) => [i, 100 + i]) };
   if (u.includes('alternative.me')) return { data: [{ value: '60', value_classification: 'Greed' }, { value: '55', value_classification: 'Greed' }] };
-  if (u.includes('fapi.binance.com/fapi/v1/premiumIndex')) return { lastFundingRate: '0.0002' };
-  if (u.includes('openInterest')) return { openInterest: '1000' };
-  if (u.includes('globalLongShortAccountRatio')) return [{ longShortRatio: '1.2' }];
+  if (u.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
   if (u.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
   if (u.includes('stablecoins.llama.fi')) return { peggedAssets: [{ circulating: { peggedUSD: 200 }, circulatingPrevWeek: { peggedUSD: 190 } }] };
   if (u.includes('faireconomy')) return [];
@@ -1246,14 +1249,16 @@ test('v6.1.14 dispatch: trending/volume/daily fire at their approved hours', asy
 
 test('v6.1.14 futures: no Binance data notifies the admin instead of staying silent', async () => {
   const { sendChannelFutures } = await import('../src/senders.js');
+  const { __resetCgDerivCache } = await import('../src/data.js');
+  __resetCgDerivCache(); // the derivatives cache is shared across tests — an earlier test's rows would defeat this test's empty mock
   const tg = [];
   const realFetch = globalThis.fetch;
-  // fapi returns JSON null for every endpoint: getBinanceFutures yields
-  // all-null fields, so hasData is false (the 2026-11-13 bundle failure).
+  // v6.1.25: CoinGecko /derivatives returns no rows: getBinanceFutures
+  // yields all-null fields, so hasData is false (the 2026-11-13 bundle failure).
   globalThis.fetch = async (url, options = {}) => {
     const u = String(url);
     if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
-    if (u.includes('fapi.binance.com')) return httpRes(200, null);
+    if (u.includes('api.coingecko.com/api/v3/derivatives')) return httpRes(200, []);
     return httpRes(200, {});
   };
   try {
@@ -1604,18 +1609,15 @@ test('v6.1.24 digest: null derivatives render as —, never null', async () => {
   assert.ok(!d.includes('Range 24h'), 'no range line without levels');
 });
 
-test('v6.1.24 futures: CoinGecko /derivatives fills funding + OI when fapi is 451', async () => {
-  const { getBinanceFutures } = await import('../src/data.js');
+test('v6.1.25 futures: fapi is never called — funding + OI come straight from CoinGecko /derivatives', async () => {
+  const { getBinanceFutures, __resetCgDerivCache } = await import('../src/data.js');
+  __resetCgDerivCache(); // fetch the mock rows for real, not an earlier test's cached rows
   const realFetch = globalThis.fetch;
-  const cgRows = [
-    { market: 'Binance (Futures)', symbol: 'BTCUSDT', contract_type: 'perpetual', funding_rate: 0.00795, open_interest: 6304106634.15 },
-    { market: 'Binance (Futures)', symbol: 'ETHUSDT', contract_type: 'perpetual', funding_rate: 0.0047, open_interest: 4275519243.26 },
-    { market: 'Bybit', symbol: 'BTCUSDT', contract_type: 'perpetual', funding_rate: 0.01, open_interest: 1 },
-  ];
+  let fapiCalls = 0;
   globalThis.fetch = async (url) => {
     const u = String(url);
-    if (u.includes('fapi.binance.com')) return httpRes(451, { code: 0, msg: 'Unavailable For Legal Reasons' });
-    if (u.includes('api.coingecko.com/api/v3/derivatives')) return httpRes(200, cgRows);
+    if (u.includes('fapi.binance.com')) { fapiCalls++; return httpRes(451, { code: 0, msg: 'Unavailable For Legal Reasons' }); }
+    if (u.includes('api.coingecko.com/api/v3/derivatives')) return httpRes(200, cgDerivRows);
     throw new Error(`unexpected fetch: ${u}`);
   };
   try {
@@ -1626,6 +1628,38 @@ test('v6.1.24 futures: CoinGecko /derivatives fills funding + OI when fapi is 45
     const eth = await getBinanceFutures('ETHUSDT', { COINGECKO_API_KEY: 'demo-key' });
     assert.ok(Math.abs(eth.fundingRate - 0.47) < 1e-9, `funding ${eth.fundingRate}`);
     assert.equal(eth.openInterest, 4275519243.26);
+    assert.equal(fapiCalls, 0, 'fapi.binance.com must never be fetched (Dec 4 21:00: 27 wasted subrequests killed the flagship AI step)');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.25 subrequests: a flagship tick with Deribit + macro dead stays far under the 50-subrequest cap', async () => {
+  // Dec 4 21:00, live: Deribit ticker + DVOL both failed, macro failed, and
+  // the state build had already spent ~48 subrequests before the flagship
+  // AI step, so all 6 providers failed "Too many subrequests" and the slot
+  // posted bundle-only. The fapi retry storm (27 fetches) was the load.
+  const { buildMarketState } = await import('../src/state.js');
+  const { __resetCgDerivCache } = await import('../src/data.js');
+  __resetCgDerivCache(); // count the real CoinGecko fetch, not a cache hit from an earlier test
+  const coins = senderCoins();
+  const realFetch = globalThis.fetch;
+  let fetches = 0;
+  let fapiCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    fetches++;
+    if (u.includes('fapi.binance.com')) { fapiCalls++; return httpRes(451, { code: 0, msg: 'Unavailable For Legal Reasons' }); }
+    if (u.includes('deribit.com') || u.includes('mempool.space')) throw new Error('dead source');
+    if (u.includes('faireconomy')) throw new Error('macro dead');
+    return httpRes(200, stateDataRoute(u, coins));
+  };
+  try {
+    const s = await buildMarketState({ COINGECKO_API_KEY: 'demo-key' });
+    assert.equal(fapiCalls, 0, 'no fapi fetch at all on the tick');
+    assert.ok(fetches <= 25, `state build must leave headroom for the AI chain: ${fetches} fetches`);
+    assert.ok(Math.abs(s.derivatives.fundingBtc - 0.795) < 1e-9, `funding still comes from CoinGecko: ${s.derivatives.fundingBtc}`);
+    assert.equal(s.derivatives.oiUsd, null, 'Deribit dead → OI honestly null');
+    assert.equal(s.macro, null, 'macro dead → null, not a crash');
+    assert.equal(s.prices.length, 32);
   } finally { globalThis.fetch = realFetch; }
 });
 
