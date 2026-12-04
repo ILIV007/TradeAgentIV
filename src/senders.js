@@ -115,7 +115,7 @@ async function collectMarketData(env) {
   const futures = {};
   if (env.ENABLE_FUTURES !== 'false') {
     for (const [id, sym] of Object.entries({ bitcoin: 'BTCUSDT', ethereum: 'ETHUSDT', solana: 'SOLUSDT' })) {
-      futures[sym] = await getBinanceFutures(sym);
+      futures[sym] = await getBinanceFutures(sym, env);
     }
   }
 
@@ -288,7 +288,7 @@ async function sendChannelFutures(env) {
     const symbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'HYPEUSDT', 'DOGEUSDT'];
     const futures = {};
     for (const sym of symbols) {
-      futures[sym] = await getBinanceFutures(sym);
+      futures[sym] = await getBinanceFutures(sym, env);
     }
     const hasData = Object.values(futures).some(f => f && (f.fundingRate != null || f.openInterest != null));
     if (!hasData) {
@@ -400,9 +400,17 @@ async function sendChannelFlagship(env, shared = null) {
     // 1 burned ~90s, the retry took a fresh 90s, and the tick died past 3
     // min with no record, no notice, no post. The retry gets only the
     // remainder of this budget, never a fresh one.
+    // v6.1.24: attempt 1 is capped at 55s of that budget. Dec 4 13:00 it
+    // ran ~115s (Gemini 15s + Workers AI 25s + Nemotron 18s + fallbacks at
+    // their caps), so the retry gate never opened and the tick died with
+    // only a KV record. The retry now always gets >=60s.
     const flagshipDeadline = Date.now() + 120000;
+    const attempt1Deadline = Date.now() + 55000;
     let attempt = 1;
-    let result = await getAIAnalysis(env, prompt, { raw: true, deadline: flagshipDeadline });
+    // Per-tick trace: lastAttempt used to be written only on success, so a
+    // failure left the Dec 3 21:00 record standing as if it were current.
+    await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, stage: 'started', attempt: 1 }, 7 * 86400);
+    let result = await getAIAnalysis(env, prompt, { raw: true, deadline: attempt1Deadline });
     let text = result?.text ?? null;
     let v = text ? validateFlagship(text, s, lang) : null;
     // v6.1.17: the retry must not re-run the identical chain — same order,
@@ -424,7 +432,15 @@ async function sendChannelFlagship(env, shared = null) {
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors: firstErrors, source: firstSource, draftLen: text?.length || 0, draft: text || null, reasons: firstReasons, attempt: 1 }, 7 * 86400);
       if (Date.now() < flagshipDeadline - 5000) {
         attempt = 2;
-        result = await getAIAnalysis(env, `${prompt}\n\nIMPORTANT: a previous draft was rejected (${errs}). Rewrite completely, fixing every issue.`, { raw: true, skipSources: firstSource ? [firstSource] : [], deadline: flagshipDeadline });
+        try {
+          result = await getAIAnalysis(env, `${prompt}\n\nIMPORTANT: a previous draft was rejected (${errs}). Rewrite completely, fixing every issue.`, { raw: true, skipSources: firstSource ? [firstSource] : [], deadline: flagshipDeadline });
+        } catch (e) {
+          // A throwing retry used to die silently with no record and no
+          // notice; fall through to the failure branch below, which records
+          // lastRejected (attempt 2) and notifies the admin.
+          console.error('[FLAGSHIP] retry threw:', e.message);
+          result = null;
+        }
         text = result?.text ?? null;
         v = text ? validateFlagship(text, s, lang) : null;
       }
@@ -444,6 +460,7 @@ async function sendChannelFlagship(env, shared = null) {
       // Keep the rejected draft for inspection — the notice alone cannot show
       // whether the model stopped early (truncated) or skipped the sections.
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text || null, reasons: attempt === 2 ? [...firstReasons, ...reasons] : firstReasons, attempt }, 7 * 86400);
+      await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, attempt, errors }, 7 * 86400);
       const block = detail.slice(0, 8).map((l) => `• ${esc(l)}`).join('\n');
       await notifyAdmin(env, '⚠️ <b>Flagship analysis failed validation</b> — no post was sent to the channel.' + (block ? `\n${block}` : ''));
       return;
@@ -539,7 +556,10 @@ async function checkMacroEvents(env, shared = null) {
     }
     if (e.actual && e.ts <= now && now - e.ts <= 3 * 3600000 && !markers.flashed.includes(key)) {
       const s = shared ?? await getFreshState(env);
-      const aiResult = await getAIAnalysis(env, buildFlashPrompt(s, e, lang), { raw: true });
+      // v6.1.24: the flash AI call runs BEFORE the flagship dispatch on the
+      // same tick and used the default 90s deadline — bound to 45s so a
+      // flashed event cannot stall the flagship's start.
+      const aiResult = await getAIAnalysis(env, buildFlashPrompt(s, e, lang), { raw: true, deadline: Date.now() + 45000 });
       let aiText = aiResult?.text ?? null;
       if (aiText && !validateGrounded(aiText, s, [e]).ok) aiText = null;
       if (!aiText) {

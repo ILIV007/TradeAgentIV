@@ -3,6 +3,16 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.24] — 2026-12-04
+
+### Fixed — flagship complete fix (owner order Dec 1: «fix ALL of it so no error remains»)
+- **RC1 — validation rejections via invented scenario levels.** The validator's corpus already accepted the 24h/7d range bounds (`s._levels`), but `stateDigest` never printed them, so the model invented $48k (Dec 4 13:00, Nemotron draft rejected) and $63k (Dec 1 13:00). The digest now prints `Range 24h / Range 7d`, and the flagship prompt tells the model a Level is the current price, the 24h range or the 7d range. Validator strictness unchanged.
+- **RC2 — retry starved by the shared 120s budget.** Attempt 1 ran ~115s on Dec 4 13:00 (every chain step near its cap), so the retry gate never opened. Attempt 1 is now capped at 55s, leaving ≥60s for the retry; Workers AI timeout 25s → 15s and `max_tokens` 4096 → 2048; the retry is wrapped in try/catch so a throwing retry still records `lastRejected` (attempt 2) and notifies instead of dying silently. The pre-flagship macro flash AI call is bounded to 45s (was the 90s default).
+- **RC3 — unrounded numbers in the analysis.** `stateDigest` printed raw floats (`$1929621320598.61`, `-9.91412%`) which the model copied verbatim. All digest numbers now go through `fmt` (price/cap/vol/pct) with `—` for nulls instead of the literal `null`.
+- **RC4 — Funding/Deribit OI/DVOL always '—'.** `fapi.binance.com` returns 451 from the Worker, so funding and OI were null on every tick. `getBinanceFutures` now falls back to CoinGecko `/derivatives` (free Demo, same key; Binance Futures rows carry `funding_rate` + `open_interest`), cached per tick — this also restores the bundle Futures post. Deribit ticker and volatility are fetched separately, so a failing volatility call no longer kills the OI (the parse itself was already correct: rows `[ts, open, high, low, close]`, close at index 4). DVOL has no CoinGecko equivalent and stays '—' if Deribit is unreachable.
+- **RC5 — traceability holes.** `handleCron`'s outer catch now notifies the admin (a `getFreshState` throw used to die in `console.error` only). `dedupSend` stamps only on a truthy result — a failed flagship no longer blocks a manual retry for 10 min. `flagship:lastAttempt` is written at flagship start and on failure, not only on success.
+- **RC6 — content.** `NEWS_KEEP` now covers Tether/USDT, Buffett/Berkshire, Strategy/Saylor, Uniswap/UNI, Nvidia/Huang, Bitwise, Fireblocks, Ripple/XRP, Metaplanet, Coinbase, Binance and quantum, so drivers can cite real news. The validator rejects drafts where BULL and BEAR share a level (Dec 3 + Dec 4: all three scenarios triggered at the current price) and any draft containing the Persian typo «اتریش».
+
 ## [6.1.21] — 2026-11-15
 
 ### Changed — Workers AI is now a live fallback in the AI chain

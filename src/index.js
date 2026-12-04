@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-//  TRADEAGENT IV HYBRID v6.1.23 — Workers AI is a live fallback in the chain
+//  TRADEAGENT IV HYBRID v6.1.24 — flagship fix: grounded ranges, 55s attempt-1 cap, CoinGecko futures fallback
 // ═══════════════════════════════════════════════════════════════
 // Worker entry: cron + HTTP router (webhook, /admin, /debug).
 import { CRON_PRICE, CRON_BUNDLE, CRON_MOVERS, COINS, TIER_1, TIER_2, TIER_3 } from './config.js';
@@ -83,7 +83,10 @@ async function handleCron(event, env) {
       console.log(`[CRON] Unknown pattern: ${cron}`);
     }
   } catch (err) {
+    // A throw before dispatch (e.g. getFreshState failing on all price
+    // APIs) used to die in console.error only — no post, no PV notice.
     console.error(`[CRON ERROR] ${cron}: ${err.message}`);
+    await notifyAdmin(env, `⚠️ <b>[CRON] ${cron} failed at ${tehranParts(tickTs).hm}</b> — no post was sent to the channel.\n• ${esc(err.message)}`);
   }
 }
 
@@ -159,7 +162,7 @@ async function handleDebug(env) {
     tier1: Object.keys(TIER_1).length,
     tier2: Object.keys(TIER_2).length,
     tier3: Object.keys(TIER_3).length,
-    version: '6.1.23',
+    version: '6.1.24',
   };
 
   if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHANNEL_ID) {
@@ -185,7 +188,7 @@ async function handleDebug(env) {
   checks.gemini_status = geminiTest.ok ? `✅ ${geminiTest.source}` : `⚠️ ${geminiTest.error}`;
 
   try {
-    const f = await getBinanceFutures('BTCUSDT');
+    const f = await getBinanceFutures('BTCUSDT', env);
     checks.futures_status = f.fundingRate != null ? `✅ OK (Funding: ${f.fundingRate.toFixed(4)}%)` : '⚠️ No data';
   } catch (e) { checks.futures_status = `❌ ${e.message}`; }
 
@@ -222,8 +225,8 @@ async function handleHttp(request, env, ctx) {
   }
   if (path === '/' && request.method === 'GET') {
     return new Response(
-      `TradeAgent IV HYBRID v6.1.23 — AI-Powered Crypto Intelligence\n\n` +
-      `Backend: v6.1.23 (Market State, Regime Engine v2, rich delivery, flagship AI products, macro watcher)\n` +
+      `TradeAgent IV HYBRID v6.1.24 — AI-Powered Crypto Intelligence\n\n` +
+      `Backend: v6.1.24 (Market State, Regime Engine v2, rich delivery, flagship AI products, macro watcher)\n` +
       `UI: Plain <blockquote> for all sections + Gemini Priority + Updated Commands\n\n` +
       `Routes:\n` +
       `  POST /webhook  → Telegram webhook\n` +

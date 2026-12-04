@@ -12,11 +12,12 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 // ── New sources (all free, no key — live-verified 2026-11-02) ──────────
 
 async function getDeribit() {
+  // Ticker and volatility fetched separately: one Promise.all meant a
+  // failing volatility call killed the OI too (oiUsd null on every tick).
+  // The volatility rows are [ts, open, high, low, close] — close is [4].
   const now = Date.now();
-  const [ticker, dvol] = await Promise.all([
-    api('https://www.deribit.com/api/v2/public/ticker?instrument_name=BTC-PERPETUAL'),
-    api(`https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${now - 86400000}&end_timestamp=${now}&resolution=3600`),
-  ]);
+  const ticker = await safe('deribit ticker', () => api('https://www.deribit.com/api/v2/public/ticker?instrument_name=BTC-PERPETUAL'));
+  const dvol = await safe('deribit dvol', () => api(`https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${now - 86400000}&end_timestamp=${now}&resolution=3600`));
   const rows = dvol?.result?.data || [];
   return {
     oiUsd: ticker?.result?.open_interest ?? null,
@@ -70,7 +71,7 @@ const NEWS_FEEDS = [
   ['CoinDesk', 'https://www.coindesk.com/arc/outboundfeeds/rss/'],
 ];
 const NEWS_HOT = /hack|exploit|cpi|fomc|federal reserve|rate (cut|hike)|inflation/i;
-const NEWS_KEEP = /fed|fomc|cpi|inflation|etf|sec\b|hack|exploit|tariff|liquidat|treasury|oil|war|rate/i;
+const NEWS_KEEP = /fed|fomc|cpi|inflation|etf|sec\b|hack|exploit|tariff|liquidat|treasury|oil|war|rate|tether|usdt|buffett|berkshire|strategy|saylor|uniswap|\buni\b|nvidia|huang|bitwise|fireblocks|ripple|xrp|metaplanet|coinbase|binance|quantum/i;
 
 async function getNews() {
   const items = [];
@@ -136,9 +137,9 @@ function computeRegime(s, prev = null) {
 async function buildMarketState(env, prev = null) {
   const [{ source, data }, globalData, fear] = await Promise.all([getCoins(env), getGlobal(env), getFearGreed()]);
   const [futBtc, futEth, futSol, deribit, onchain, defi, macro, news, btcSpark] = await Promise.all([
-    safe('futures BTC', () => getBinanceFutures('BTCUSDT')),
-    safe('futures ETH', () => getBinanceFutures('ETHUSDT')),
-    safe('futures SOL', () => getBinanceFutures('SOLUSDT')),
+    safe('futures BTC', () => getBinanceFutures('BTCUSDT', env)),
+    safe('futures ETH', () => getBinanceFutures('ETHUSDT', env)),
+    safe('futures SOL', () => getBinanceFutures('SOLUSDT', env)),
     safe('deribit', getDeribit),
     safe('mempool', getMempool),
     safe('defillama', getDefi),
