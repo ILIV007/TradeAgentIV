@@ -3,6 +3,14 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.26] — 2026-12-05
+
+### Fixed — the Dec 5 13:00 flagship died on a truncated draft (owner order: fix it completely, architecture changes allowed)
+- **Root cause — raw mode accepted a truncated draft as chain success.** `flagship:lastRejected` (ts 1796463154265, attempt 2) shows a 700-char Gemini draft ending mid-sentence ("2. Extreme sentiment — The Fear and", only VERDICT/OVERVIEW/DRIVERS present) with `finishReason` NOT `MAX_TOKENS`. Attempt 1 was Gemini 503 → Workers AI 15s timeout → a Nemotron draft the validator rejected (its record was overwritten by attempt 2's). Attempt 2's Gemini fragment passed the raw ≥100-char floor, so the chain returned it and never tried Workers AI / Groq / Nemotron / Gemma; the sender then rejected it and the 120s budget was gone. The non-flagship AI path never had this failure — it validates in-chain (`isValidAIResponse`), so a truncated draft falls through to the next provider.
+- **The chain now validates flagship drafts in-flight and completes a truncated one with the same provider.** `getAIAnalysis` accepts `opts.validateDraft` (flagship only): each provider's draft is judged by the caller's validator; a draft that fails ONLY because its tail is missing (no terminal `===PERSIAN===`/`===INVALIDATION===` marker, no grounding/typo errors) gets ONE same-provider continuation call and the joined text is validated; anything else is a provider failure and the chain moves on. Without a validator the raw path is unchanged (flash/macro), and the legacy non-raw path is untouched.
+- **Sender:** `sendChannelFlagship` passes its `validateFlagship`-based validator to both attempts; the retry prompt mentions a rejected draft only when one actually existed (with in-chain validation the retry runs only when attempt 1 returned nothing). When the chain returns nothing, the last in-chain validation failure (draft + errors) is kept for `flagship:lastRejected` and the admin notice instead of a bare "AI returned no result" — a slot that dies on validation still names the draft, its missing sections and the truncation cause.
+- **Regression guards.** A chain unit test replays the truncated-Gemini shape and asserts the draft is completed in place (2 Gemini calls, joined draft validates, chain stops). An end-to-end flagship test replays the Dec 5 13:00 shape (Gemini 503 + Workers AI timeout + truncated Nemotron draft) and asserts the slot posts from attempt 1 with no admin notify. Validator strictness, chain order and cron patterns unchanged.
+
 ## [6.1.25] — 2026-12-04
 
 ### Fixed — the Dec 4 21:00 flagship died on the 50-subrequest cap (owner order: fix it completely tonight)

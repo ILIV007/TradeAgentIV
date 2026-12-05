@@ -2,7 +2,7 @@
 import { COINS, ALERT_PRESETS } from './config.js';
 import { fmt, esc } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
-import { getAIAnalysis, getLastAIFailureReasons, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
+import { getAIAnalysis, getLastAIFailureReasons, getLastAIValidation, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
 import { sendMessage, sendRich, sendPoll, sendChannelSticker } from './telegram.js';
 import { dedupSend, DEDUP_SKIPPED, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
@@ -396,6 +396,18 @@ async function sendChannelFlagship(env, shared = null) {
     const s = shared ?? await getFreshState(env);
     const lang = await getLang(env);
     const prompt = buildFlagshipPrompt(s, lang);
+    // v6.1.26: the chain validates flagship drafts in-flight and completes
+    // a truncated one with the same provider (Dec 5 13:00: Gemini's
+    // 700-char draft cut mid-sentence counted as chain success in raw mode,
+    // so the chain stopped and the attempt died on validation). A draft
+    // missing its terminal section is truncated, not wrong — completion can
+    // repair it; anything else rotates to the next provider.
+    const terminalMarker = lang === 'fa' ? '===INVALIDATION===' : '===PERSIAN===';
+    const validateDraft = (text) => {
+      const v = validateFlagship(text, s, lang);
+      const truncated = !text.includes(terminalMarker) && !v.errors.some((e) => e.includes('ungrounded') || e.includes('typo'));
+      return { ok: v.ok, truncated, errors: v.errors };
+    };
     // v6.1.23: ONE shared 120s budget for attempt 1 + retry. Nov 21: attempt
     // 1 burned ~90s, the retry took a fresh 90s, and the tick died past 3
     // min with no record, no notice, no post. The retry gets only the
@@ -410,9 +422,17 @@ async function sendChannelFlagship(env, shared = null) {
     // Per-tick trace: lastAttempt used to be written only on success, so a
     // failure left the Dec 3 21:00 record standing as if it were current.
     await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, stage: 'started', attempt: 1 }, 7 * 86400);
-    let result = await getAIAnalysis(env, prompt, { raw: true, deadline: attempt1Deadline });
+    let result = await getAIAnalysis(env, prompt, { raw: true, deadline: attempt1Deadline, validateDraft });
     let text = result?.text ?? null;
     let v = text ? validateFlagship(text, s, lang) : null;
+    // v6.1.26: when the chain returns nothing, the drafts it validated and
+    // rejected in-flight are still the diagnosis — the last one is what the
+    // record, the retry note and the admin notice describe, instead of
+    // 'AI returned no result' with no draft and no errors.
+    if (!text) {
+      const lastInvalid = getLastAIValidation();
+      if (lastInvalid?.draft) { text = lastInvalid.draft; v = validateFlagship(text, s, lang); }
+    }
     // v6.1.17: the retry must not re-run the identical chain — same order,
     // same first-live-provider, temperature 0.3 means the same failure mode
     // reproduces (Nov 13: same cap, same number; Nov 14: a 62-char stub
@@ -420,7 +440,7 @@ async function sendChannelFlagship(env, shared = null) {
     // rejected draft. And keep the first attempt's diagnostics — every
     // getAIAnalysis call resets them, so the notice would otherwise show
     // only attempt 2.
-    const firstSource = result?.source || null;
+    const firstSource = result?.source || getLastAIValidation()?.source || null;
     const firstErrors = v?.errors || [];
     const firstReasons = getLastAIFailureReasons();
     if (!v?.ok) {
@@ -433,7 +453,13 @@ async function sendChannelFlagship(env, shared = null) {
       if (Date.now() < flagshipDeadline - 5000) {
         attempt = 2;
         try {
-          result = await getAIAnalysis(env, `${prompt}\n\nIMPORTANT: a previous draft was rejected (${errs}). Rewrite completely, fixing every issue.`, { raw: true, skipSources: firstSource ? [firstSource] : [], deadline: flagshipDeadline });
+          // With in-chain validation the retry only runs when attempt 1
+          // returned nothing, so there is no rejected draft to describe —
+          // the note goes in only when one actually existed.
+          const retryPrompt = firstErrors.length
+            ? `${prompt}\n\nIMPORTANT: a previous draft was rejected (${errs}). Rewrite completely, fixing every issue.`
+            : prompt;
+          result = await getAIAnalysis(env, retryPrompt, { raw: true, skipSources: firstSource ? [firstSource] : [], deadline: flagshipDeadline, validateDraft });
         } catch (e) {
           // A throwing retry used to die silently with no record and no
           // notice; fall through to the failure branch below, which records
@@ -443,6 +469,10 @@ async function sendChannelFlagship(env, shared = null) {
         }
         text = result?.text ?? null;
         v = text ? validateFlagship(text, s, lang) : null;
+        if (!text) {
+          const lastInvalid = getLastAIValidation();
+          if (lastInvalid?.draft) { text = lastInvalid.draft; v = validateFlagship(text, s, lang); }
+        }
       }
     }
     if (!v?.ok) {
