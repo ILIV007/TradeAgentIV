@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-//  TRADEAGENT IV HYBRID v6.1.26 — flagship drafts validated in-chain + same-provider completion (truncated draft killed Dec 5 13:00 flagship)
+//  TRADEAGENT IV HYBRID v6.1.27 — Fear & Greed from CoinGecko /global (Alternative.me fallback only)
 // ═══════════════════════════════════════════════════════════════
 // Worker entry: cron + HTTP router (webhook, /admin, /debug).
 import { CRON_PRICE, CRON_BUNDLE, CRON_MOVERS, COINS, TIER_1, TIER_2, TIER_3 } from './config.js';
@@ -162,7 +162,7 @@ async function handleDebug(env) {
     tier1: Object.keys(TIER_1).length,
     tier2: Object.keys(TIER_2).length,
     tier3: Object.keys(TIER_3).length,
-    version: '6.1.26',
+    version: '6.1.27',
   };
 
   if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHANNEL_ID) {
@@ -193,7 +193,7 @@ async function handleDebug(env) {
   } catch (e) { checks.futures_status = `❌ ${e.message}`; }
 
   try {
-    const fng = await getFearGreed();
+    const fng = await getFearGreed(env);
     checks.fng_status = fng?.data ? `✅ OK (${fng.data[0].value}/100)` : '⚠️ No data';
   } catch (e) { checks.fng_status = `❌ ${e.message}`; }
 
@@ -225,8 +225,8 @@ async function handleHttp(request, env, ctx) {
   }
   if (path === '/' && request.method === 'GET') {
     return new Response(
-      `TradeAgent IV HYBRID v6.1.26 — AI-Powered Crypto Intelligence\n\n` +
-      `Backend: v6.1.26 (Market State, Regime Engine v2, rich delivery, flagship AI products, macro watcher)\n` +
+      `TradeAgent IV HYBRID v6.1.27 — AI-Powered Crypto Intelligence\n\n` +
+      `Backend: v6.1.27 (Market State, Regime Engine v2, rich delivery, flagship AI products, macro watcher)\n` +
       `UI: Plain <blockquote> for all sections + Gemini Priority + Updated Commands\n\n` +
       `Routes:\n` +
       `  POST /webhook  → Telegram webhook\n` +

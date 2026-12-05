@@ -1,6 +1,7 @@
 // TradeAgent IV — market data: price failover, movers, futures, global, trending, F&G.
 import { COINS, COIN_IDS, BINANCE_MAP, SYMBOL_TO_ID, CMC_SYMBOLS, COINGECKO_BASE, CMC_BASE, FNG_URL, EMOTION_STATES } from './config.js';
-import { fetchWithTimeout } from './utils.js';
+import { fetchWithTimeout, fmt } from './utils.js';
+import { kvGetJSON, kvPutJSON } from './store.js';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 5. EMOTION ENGINE
@@ -318,13 +319,65 @@ async function getTrending(env) {
   return null;
 }
 
-async function getFearGreed() {
-  try {
-    return await api(FNG_URL);
-  } catch (e) {
-    console.error('[API] F&G fail:', e.message);
-    return null;
+// v6.1.27: Fear & Greed comes from CoinGecko /global (owner-approved free
+// switch, Dec 5) — the same endpoint already fetched for dominance/market
+// cap, so the field rides along for free when the caller passes its
+// globalData in. The free endpoint returns only today's value; yesterday's
+// comes from a KV cache (two slots, rolled when the stored day differs).
+// Alternative.me stays as fallback only, in the same normalized shape, so
+// every caller is untouched. CoinGecko's methodology differs from
+// Alternative.me's, so the printed number WILL differ from before —
+// expected, not a bug.
+const FNG_TODAY_KEY = 'fng:today';
+const FNG_YDAY_KEY = 'fng:yday';
+
+function fngClassification(sentiment) {
+  const map = { extreme_fear: 'Extreme Fear', fear: 'Fear', neutral: 'Neutral', greed: 'Greed', extreme_greed: 'Extreme Greed' };
+  return map[String(sentiment || '').toLowerCase()] || 'Neutral';
+}
+
+async function fngYesterday(env, todayValue) {
+  // Returns yesterday's value (or null) and stores today's for tomorrow.
+  // Idempotent within a day: the roll happens only when the stored day
+  // differs from today (fmt.date() is the UTC day, same as the codebase's
+  // other day keys).
+  if (!env?.ALERTS_KV) return null;
+  const today = fmt.date();
+  const stored = await kvGetJSON(env, FNG_TODAY_KEY);
+  if (stored?.date === today) {
+    const yday = await kvGetJSON(env, FNG_YDAY_KEY);
+    return yday?.value ?? null;
   }
+  if (stored?.value != null) await kvPutJSON(env, FNG_YDAY_KEY, { value: stored.value, date: stored.date }, 2 * 86400);
+  await kvPutJSON(env, FNG_TODAY_KEY, { value: todayValue, date: today }, 2 * 86400);
+  return stored?.value ?? null;
+}
+
+async function getFearGreed(env = null, globalData = null) {
+  // Primary: CoinGecko /global — from the already-fetched global response
+  // when the caller has it (zero extra fetches), else one direct fetch.
+  let fng = globalData?.data?.fear_and_greed_index || null;
+  let updatedAt = globalData?.data?.updated_at || null;
+  if (!fng && env) {
+    try {
+      const g = await getGlobalCG(env);
+      fng = g?.data?.fear_and_greed_index || null;
+      updatedAt = g?.data?.updated_at || null;
+    } catch (e) { console.error('[API] F&G global fail:', e.message); }
+  }
+  const value = fng?.value != null ? parseInt(fng.value) : NaN;
+  if (!Number.isNaN(value)) {
+    const yday = await fngYesterday(env, value);
+    const rows = [{ value: String(value), value_classification: fngClassification(fng.sentiment), timestamp: typeof updatedAt === 'number' ? updatedAt : Math.floor(Date.now() / 1000) }];
+    if (yday != null) rows.push({ value: String(yday), value_classification: '', timestamp: null });
+    return { data: rows };
+  }
+  // Fallback only: Alternative.me (today + yesterday in one call).
+  try {
+    const alt = await api(FNG_URL);
+    if (alt?.data?.[0]) return alt;
+  } catch (e) { console.error('[API] F&G fallback fail:', e.message); }
+  return null;
 }
 
 export { calculateEmotionState, api, getCoinsCG, getCoinsCMC, getCoinsBinance, missingCoinIds, getCoins, getTopGainersLosersBinance, getTopGainersLosersCG, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, getGlobal, getTrending, getFearGreed, __resetCgDerivCache };

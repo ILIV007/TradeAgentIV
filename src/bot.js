@@ -33,7 +33,9 @@ async function handleStart(chatId, userId, env) {
 }
 
 async function handlePrices(chatId, env) {
-  const [{ source, data }, globalData, fear] = await Promise.all([getCoins(env), getGlobal(env), getFearGreed()]);
+  const [{ source, data }, globalData] = await Promise.all([getCoins(env), getGlobal(env)]);
+  // v6.1.27: F&G rides in the /global response already fetched above.
+  const fear = await getFearGreed(env, globalData);
   const ctx = { btcDominance: Number(globalData?.data?.market_cap_percentage?.btc || 0).toFixed(1), fearGreed: fear?.data?.[0] ? parseInt(fear.data[0].value) : null };
   await sendMessage(env, chatId, await buildPrice(data, source, ctx, await getLang(env)));
 }
@@ -44,9 +46,11 @@ async function handleVolume(chatId, env) {
 }
 
 async function handleDaily(chatId, env) {
-  const [{ source, data }, globalData, trending, fear] = await Promise.all([
-    getCoins(env), getGlobal(env), getTrending(env), getFearGreed(),
+  const [{ source, data }, globalData, trending] = await Promise.all([
+    getCoins(env), getGlobal(env), getTrending(env),
   ]);
+  // v6.1.27: F&G rides in the /global response already fetched above.
+  const fear = await getFearGreed(env, globalData);
   await sendMessage(env, chatId, await buildDaily(data, globalData, trending, fear, source, await getLang(env)));
 }
 
@@ -61,7 +65,7 @@ async function handleTrending(chatId, env) {
 }
 
 async function handleFng(chatId, env) {
-  const fear = await getFearGreed();
+  const fear = await getFearGreed(env);
   await sendMessage(env, chatId, await buildFng(fear, await getLang(env)));
 }
 
@@ -178,7 +182,7 @@ async function handleAPIStatus(chatId, env) {
   try { const cg = await getCoinsCG(env); checks.push(`CoinGecko: ${cg ? '✅' : '⚠️'}`); } catch(e) { checks.push(`CoinGecko: ❌`); }
   try { const bin = await getCoinsBinance(); checks.push(`Binance: ${bin ? '✅' : '⚠️'}`); } catch(e) { checks.push(`Binance: ❌`); }
   try { const f = await getBinanceFutures('BTCUSDT', env); checks.push(`Futures: ${f.fundingRate != null ? '✅' : '⚠️'}`); } catch(e) { checks.push(`Futures: ❌`); }
-  try { const fng = await getFearGreed(); checks.push(`F&G: ${fng?.data ? '✅' : '⚠️'}`); } catch(e) { checks.push(`F&G: ❌`); }
+  try { const fng = await getFearGreed(env); checks.push(`F&G: ${fng?.data ? '✅' : '⚠️'}`); } catch(e) { checks.push(`F&G: ❌`); }
   try { const mov = await getTopGainersLosers(env); checks.push(`Movers: ${mov ? '✅' : '⚠️'}`); } catch(e) { checks.push(`Movers: ❌`); }
   
   let text = `📊 <b>API Health Check</b>\n\n${checks.join('\n')}\n\nUse /debug for detailed report.`;

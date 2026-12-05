@@ -94,14 +94,15 @@ async function checkAlerts(env, coins) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 async function collectMarketData(env) {
-  const [{ source, data }, globalData, trending, fear, gainersLosers, categories] = await Promise.all([
+  const [{ source, data }, globalData, trending, gainersLosers, categories] = await Promise.all([
     getCoins(env),
     getGlobal(env),
     getTrending(env),
-    getFearGreed(),
     getTopGainersLosers(env).catch(e => { console.error('[COLLECT] Movers error:', e.message); return null; }),
     getCategories(env).catch(() => null),
   ]);
+  // v6.1.27: F&G rides in the /global response already fetched above.
+  const fear = await getFearGreed(env, globalData);
 
   const changes7d = {}, changes30d = {};
   if (env.COINGECKO_API_KEY) {
@@ -183,9 +184,11 @@ async function sendChannelVolume(env) {
 async function sendChannelDaily(env) {
   ensureChannel(env);
   return await dedupSend(env, 'daily', async () => {
-    const [{ source, data }, globalData, trending, fear] = await Promise.all([
-      getCoins(env), getGlobal(env), getTrending(env), getFearGreed(),
+    const [{ source, data }, globalData, trending] = await Promise.all([
+      getCoins(env), getGlobal(env), getTrending(env),
     ]);
+    // v6.1.27: F&G rides in the /global response already fetched above.
+    const fear = await getFearGreed(env, globalData);
     return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildDaily(data, globalData, trending, fear, source, await getLang(env)));
   });
 }
@@ -208,7 +211,7 @@ async function sendChannelTrending(env) {
 async function sendChannelFng(env) {
   ensureChannel(env);
   return await dedupSend(env, 'fng', async () => {
-    const fear = await getFearGreed();
+    const fear = await getFearGreed(env);
     return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildFng(fear, await getLang(env)));
   });
 }

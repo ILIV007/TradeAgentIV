@@ -140,7 +140,10 @@ function computeRegime(s, prev = null) {
 // ── Build ────────────────────────────────────────────────────────────────
 
 async function buildMarketState(env, prev = null) {
-  const [{ source, data }, globalData, fear] = await Promise.all([getCoins(env), getGlobal(env), getFearGreed()]);
+  const [{ source, data }, globalData] = await Promise.all([getCoins(env), getGlobal(env)]);
+  // v6.1.27: F&G rides in the /global response already fetched above —
+  // getFearGreed reads the field from it with zero extra fetches.
+  const fear = await getFearGreed(env, globalData);
   const [futBtc, futEth, futSol, deribit, onchain, defi, macro, news, btcSpark] = await Promise.all([
     safe('futures BTC', () => getBinanceFutures('BTCUSDT', env)),
     safe('futures ETH', () => getBinanceFutures('ETHUSDT', env)),

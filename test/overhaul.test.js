@@ -1821,3 +1821,97 @@ test('v6.1.26 flagship: Gemini 503 + Workers AI timeout + truncated Nemotron dra
     assert.ok(reasons.includes('503') && reasons.includes('Timeout after 15000ms'), 'the attempt-1 provider failures stay in the diagnostics');
   } finally { globalThis.fetch = realFetch; }
 });
+
+test('v6.1.27 F&G: CoinGecko /global field is used with zero extra fetches when the caller passes globalData', async () => {
+  // Dec 5, owner-approved: F&G switches from Alternative.me to CoinGecko
+  // /global (fear_and_greed_index, live on the free endpoint — verified
+  // Dec 5: value 15, extreme_fear). The field rides in the /global
+  // response the tick already fetches, so no fetch happens here at all.
+  const { getFearGreed } = await import('../src/data.js');
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new Error('no fetch expected — the field rides in the passed /global response'); };
+  try {
+    const kv = makeKVStub();
+    const env = { ALERTS_KV: kv, COINGECKO_API_KEY: 'demo-key' };
+    const globalData = { data: { total_market_cap: { usd: 3e12 }, market_cap_percentage: { btc: 57.5 }, fear_and_greed_index: { value: 15, sentiment: 'extreme_fear' }, updated_at: 1764931200 } };
+    const f = await getFearGreed(env, globalData);
+    assert.ok(f?.data?.[0], 'a today row is returned');
+    assert.equal(f.data[0].value, '15');
+    assert.equal(f.data[0].value_classification, 'Extreme Fear');
+    assert.equal(f.data[0].timestamp, 1764931200);
+    assert.equal(f.data.length, 1, 'no yesterday row on a cold cache');
+    const cached = JSON.parse(await kv.get('fng:today'));
+    assert.equal(cached.value, 15, "today's value is cached for tomorrow");
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.27 F&G: yesterday comes from the KV cache and rolls only once per day', async () => {
+  const { getFearGreed } = await import('../src/data.js');
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const kv = makeKVStub({ 'fng:today': JSON.stringify({ value: 55, date: yesterday }) });
+  const env = { ALERTS_KV: kv, COINGECKO_API_KEY: 'demo-key' };
+  const globalData = { data: { fear_and_greed_index: { value: 60, sentiment: 'greed' } } };
+  const f = await getFearGreed(env, globalData);
+  assert.equal(f.data[0].value, '60');
+  assert.equal(f.data[1].value, '55', "yesterday's cached value is the second row");
+  assert.equal(JSON.parse(await kv.get('fng:yday')).value, 55);
+  assert.equal(JSON.parse(await kv.get('fng:today')).value, 60);
+  // Same day again: no re-roll — yesterday stays 55, today stays 60.
+  const f2 = await getFearGreed(env, globalData);
+  assert.equal(f2.data[1].value, '55');
+  assert.equal(JSON.parse(await kv.get('fng:today')).value, 60);
+});
+
+test('v6.1.27 F&G: no CoinGecko field anywhere falls back to Alternative.me in the same shape', async () => {
+  const { getFearGreed } = await import('../src/data.js');
+  const realFetch = globalThis.fetch;
+  const seen = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    seen.push(u);
+    if (u.includes('api.coingecko.com/api/v3/global')) return httpRes(200, { data: { total_market_cap: { usd: 3e12 }, market_cap_percentage: { btc: 57.5 } } });
+    if (u.includes('alternative.me')) return httpRes(200, { data: [{ value: '60', value_classification: 'Greed', timestamp: 1764931200 }, { value: '55', value_classification: 'Greed', timestamp: 1764844800 }] });
+    throw new Error('unexpected ' + u);
+  };
+  try {
+    const f = await getFearGreed({ ALERTS_KV: makeKVStub(), COINGECKO_API_KEY: 'demo-key' });
+    assert.equal(f.data[0].value, '60');
+    assert.equal(f.data[1].value, '55');
+    assert.ok(seen.some((u) => u.includes('alternative.me')), 'fallback was actually used');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.27 F&G: CoinGecko sentiment snake_case maps to Title Case, unknown maps to Neutral', async () => {
+  const { getFearGreed } = await import('../src/data.js');
+  const env = { ALERTS_KV: makeKVStub() };
+  const cases = [['extreme_greed', 'Extreme Greed'], ['greed', 'Greed'], ['neutral', 'Neutral'], ['fear', 'Fear'], ['extreme_fear', 'Extreme Fear'], ['weird', 'Neutral']];
+  for (const [sentiment, expected] of cases) {
+    const f = await getFearGreed(env, { data: { fear_and_greed_index: { value: 50, sentiment } } });
+    assert.equal(f.data[0].value_classification, expected, sentiment);
+  }
+});
+
+test('v6.1.27 F&G post: the channel post shows the CoinGecko value and the cached yesterday', async () => {
+  const { sendChannelFng } = await import('../src/senders.js');
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  const kv = makeKVStub({ 'fng:today': JSON.stringify({ value: 9, date: yesterday }) });
+  const tg = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
+    if (u.includes('api.coingecko.com/api/v3/global')) return httpRes(200, { data: { fear_and_greed_index: { value: 15, sentiment: 'extreme_fear' }, updated_at: 1764931200 } });
+    throw new Error('unexpected ' + u);
+  };
+  try {
+    const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', ALERTS_KV: kv, COINGECKO_API_KEY: 'demo-key' };
+    await sendChannelFng(env);
+    const post = tg.find((b) => String(b.chat_id) === '-100123');
+    assert.ok(post, 'F&G post sent to the channel');
+    const txt = JSON.stringify(post);
+    assert.ok(txt.includes('15/100'), 'CoinGecko value, not Alternative.me');
+    assert.ok(txt.includes('Extreme Fear'), 'CoinGecko classification');
+    assert.ok(txt.includes('Yesterday: 9/100'), 'cached yesterday shown');
+    assert.ok(!txt.includes('unavailable'), 'no unavailable fallback text');
+  } finally { globalThis.fetch = realFetch; }
+});
