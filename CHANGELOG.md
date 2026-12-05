@@ -3,6 +3,22 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.28] — 2026-12-05
+
+### Fixed — Flagship analysis covers the day's news instead of generic price/fear/breadth (Dec 5 21:00 covered 0 of 8 benchmarks)
+
+- **Prompt now grounds the flagship in the Headlines line.** OVERVIEW leads with the day's most important news event (name + number + what it means); at least one of the three DRIVERS must be a news event from the Headlines line; numbers are cited exactly as printed in the DATA (same rounding, never add precision); scenario Levels are 24h/7d range bounds, never the current price.
+- **Validator enforces it (extended, not loosened).** A new news-driver rule (English only — Persian transliteration can't word-match): when the shown headlines carry topic words, at least one DRIVERS line must name one of them by stem match, with the error naming the topics so the retry can fix it. A new level rule (all languages): no scenario Level may equal the current BTC price (within 0.5%) unless it is a 24h/7d range bound. The Dec 5 21:00 draft (price-only drivers, BASE at $44,328 = the current price) is rejected by both.
+- **News feed rebuilt so the stories actually reach the prompt.** `NEWS_KEEP` is now derived from `NEWS_TOPIC_WORDS` (bounded fragments — `\bwar\b` no longer matches "Payward", `\bsec\b` no longer matches "sector"), with new keywords `openai|anthropic|margins?|leverag|outflow|inflow|payroll|job\w*` (the OpenAI revenue-miss, Trump Media margin-call and leveraged-liquidation stories were invisible). `getNews` caps 2 headlines per topic and keeps 12 (was 8 freshest — one quantum cluster crowded out Metaplanet / payrolls / Nvidia); the prompt shows 6 headlines (was 4). RSS titles are HTML-entity decoded (`&#39;` → `'`). `newsTopic()` returns the canonical keeping word per headline (diversity-cap key); `newsTopics()` returns every matched word (validator).
+- **Open Interest falls back to CoinGecko `/derivatives`.** `oiUsd = deribit?.oiUsd ?? futBtc?.openInterest ?? null` — Deribit is dead from the Worker while the CoinGecko row already served OI. Label is now venue-neutral "Open Interest" (was "Deribit OI"). DVOL stays '—' honestly: Deribit is its only source and there is no fallback.
+- **Digest prints 1-decimal percentages, like the rich table.** A local `p1` helper in `stateDigest` covers the BTC/ETH line, Breadth Best/Weakest, derivatives funding + OI Δ and stablecoin Δ. `fmt.pct` is untouched (used by classic posts and flashes). The 2-decimal form (-27.15%) was being copied verbatim into the analysis prose.
+
+### Known limits (not built in this round)
+
+- The exact daily ETF flow figure is not in the free RSS feeds — the ETF *topic* now reaches the prompt via headlines, not the flow number.
+- The standing 9th-test items (Tether/Strategy/Buffett/UNI) need a persistent watchlist mechanism, not RSS freshness.
+- The macro calendar (ForexFactory) stays dead from the Worker (v6.1.25 status quo); payrolls reach the prompt only via RSS headlines.
+
 ## [6.1.27] — 2026-12-05
 
 ### Changed — Fear & Greed now comes from CoinGecko /global (owner-approved free switch, Dec 5)

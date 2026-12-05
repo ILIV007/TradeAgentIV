@@ -212,7 +212,7 @@ test('market state assembles all sources and survives dead ones', async () => {
     assert.equal(s.fearGreed.yday, 55);
     assert.equal(s.global.btcDominance, 57.5);
     assert.ok(Math.abs(s.derivatives.fundingBtc - 0.795) < 1e-9, `funding comes from CoinGecko /derivatives: ${s.derivatives.fundingBtc}`);
-    assert.equal(s.derivatives.oiUsd, null); // deribit dead → fail-soft
+    assert.equal(s.derivatives.oiUsd, 6304106634.15); // v6.1.28: deribit dead → OI falls back to CoinGecko /derivatives, not null
     assert.ok(s.onchain && s.onchain.feeFast === null && s.onchain.hashrateEHs === null); // dead source degrades to null fields
     assert.equal(s.defi.tvl, 150);
     // v6.1.11 CPU diet: the stablecoins payload is no longer fetched —
@@ -1106,7 +1106,9 @@ test('v6.1.11 CPU diet: AI prompt omits the stablecoin segment when it is null (
   // v6.1.24 (RC1+RC3): the digest prints rounded figures only — the model
   // used to copy raw floats ($1929621320598.61, -9.91412%) verbatim — and
   // the 24h/7d range bounds the validator already accepts.
-  assert.ok(d.includes('BTC $78,000 (24h +1.50%, 7d -2.00%)'), 'BTC line rounded');
+  // v6.1.28 (RC5): percentages are 1-decimal, like the rich table — the
+  // 2-decimal form (-27.15%) was copied verbatim into the analysis prose.
+  assert.ok(d.includes('BTC $78,000 (24h +1.5%, 7d -2.0%)'), 'BTC line rounded');
   assert.ok(d.includes('Range 24h: $77,200 – $78,500 · Range 7d: $76,800 – $81,500'), 'range bounds printed for the model');
   assert.ok(d.includes('Market cap $2.60T'), 'market cap rounded');
   assert.ok(!/\$\d{10,}/.test(d), 'no raw 10+ digit figure may reach the prompt');
@@ -1592,7 +1594,7 @@ test('v6.1.24 prompt: range levels are grounded and printed for the model (RC1)'
   const s = v6State();
   const p = buildFlagshipPrompt(s);
   assert.ok(p.includes('Range 24h: $77,200 – $78,500 · Range 7d: $76,800 – $81,500'), 'ranges in the DATA block');
-  assert.ok(p.includes('the current price, the 24h range or the 7d range'), 'Level instruction names the ranges');
+  assert.ok(p.includes('one of the 24h/7d range bounds, never the current price'), 'Level instruction names the ranges, never the current price');
   assert.ok(validateGrounded('A break above the $78,500 24h high', s).ok, '24h high is grounded');
   assert.equal(validateGrounded('BTC will bounce from the $48,000 support zone', s).ok, false, 'the Dec 4 invented $48k still fails');
 });
@@ -1605,7 +1607,7 @@ test('v6.1.24 digest: null derivatives render as —, never null', async () => {
   delete s._levels;
   const d = stateDigest(s);
   assert.ok(!d.includes('null'), 'no literal null may reach the AI prompt');
-  assert.ok(d.includes('Derivatives: funding BTC — / ETH — / SOL — · Deribit OI — · DVOL —'), d);
+  assert.ok(d.includes('Derivatives: funding BTC — / ETH — / SOL — · Open Interest — · DVOL —'), d);
   assert.ok(!d.includes('Range 24h'), 'no range line without levels');
 });
 
@@ -1657,7 +1659,7 @@ test('v6.1.25 subrequests: a flagship tick with Deribit + macro dead stays far u
     assert.equal(fapiCalls, 0, 'no fapi fetch at all on the tick');
     assert.ok(fetches <= 25, `state build must leave headroom for the AI chain: ${fetches} fetches`);
     assert.ok(Math.abs(s.derivatives.fundingBtc - 0.795) < 1e-9, `funding still comes from CoinGecko: ${s.derivatives.fundingBtc}`);
-    assert.equal(s.derivatives.oiUsd, null, 'Deribit dead → OI honestly null');
+    assert.equal(s.derivatives.oiUsd, 6304106634.15, 'Deribit dead → OI falls back to CoinGecko /derivatives (v6.1.28)');
     assert.equal(s.macro, null, 'macro dead → null, not a crash');
     assert.equal(s.prices.length, 32);
   } finally { globalThis.fetch = realFetch; }
@@ -1914,4 +1916,105 @@ test('v6.1.27 F&G post: the channel post shows the CoinGecko value and the cache
     assert.ok(txt.includes('Yesterday: 9/100'), 'cached yesterday shown');
     assert.ok(!txt.includes('unavailable'), 'no unavailable fallback text');
   } finally { globalThis.fetch = realFetch; }
+});
+
+// ── v6.1.28 — flagship content: the Dec 5 21:00 analysis covered 0 of 8
+// benchmarks (no liquidations, ETF, Metaplanet, Nvidia/OpenAI, payrolls,
+// quantum) and set BASE to the current price. Measured causes: the prompt
+// never asked for news (the Headlines line was inert), the RSS filter
+// missed the stories (no openai/margin/leverag keywords; one topic cluster
+// crowded the list), Deribit OI was null while CoinGecko OI sat unused,
+// and the digest printed 2-decimal percentages the model copied.
+test('v6.1.28 flagship: a draft covering none of the shown headlines is rejected; one naming a headline event passes', async () => {
+  const { validateFlagship } = await import('../src/ai.js');
+  const s = v6State();
+  s.news = [
+    { title: 'Ripple CEO Says 2028 No Longer Soon Enough for Quantum-Safe XRP', src: 'Decrypt', ts: Date.now(), impact: 'normal' },
+    { title: 'Binance announces post-quantum upgrade for blockchain security', src: 'CoinTelegraph', ts: Date.now(), impact: 'normal' },
+    { title: 'From Bitcoin to Zcash: How Crypto Projects Are Moving to Go Quantum-Safe', src: 'Decrypt', ts: Date.now(), impact: 'normal' },
+    { title: 'If an AI Helps Hack Your Company, Who Pays? Big Companies Don’t Really Know', src: 'Decrypt', ts: Date.now(), impact: 'high' },
+  ];
+  const v = validateFlagship(flagshipDraft, s);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => e.includes('at least one driver must name a headline event')), v.errors.join('; '));
+  const withNews = flagshipDraft.replace(
+    '2. Calm leverage — funding is 0.01% and DVOL is 38.5, with Deribit open interest at $650M (up 1.2%)',
+    '2. Post-quantum rush — Binance announces a post-quantum upgrade while Fear & Greed sits at 60',
+  );
+  const v2 = validateFlagship(withNews, s);
+  assert.ok(v2.ok, v2.errors.join('; '));
+});
+
+test('v6.1.28 flagship: a scenario level at the current price is rejected; a range-bound level passes', async () => {
+  const { validateFlagship } = await import('../src/ai.js');
+  const s = v6State();
+  const atPrice = flagshipDraft.replace('Lean: FLAT\nLevel: NONE\nSide: NONE', 'Lean: DOWN\nLevel: 77910\nSide: BELOW');
+  const v = validateFlagship(atPrice, s);
+  assert.equal(v.ok, false);
+  assert.ok(v.errors.some((e) => e.includes('BASE: level must be a range bound')), v.errors.join('; '));
+  const atBound = flagshipDraft.replace('Lean: FLAT\nLevel: NONE\nSide: NONE', 'Lean: DOWN\nLevel: 77200\nSide: BELOW');
+  const v2 = validateFlagship(atBound, s);
+  assert.ok(v2.ok, v2.errors.join('; '));
+});
+
+test('v6.1.28 flagship prompt: the news-driver requirement and the range-bound Level rule are in the prompt (EN + FA)', async () => {
+  const { buildFlagshipPrompt } = await import('../src/ai.js');
+  const s = v6State();
+  const en = buildFlagshipPrompt(s);
+  assert.ok(en.includes('At least one of the three drivers MUST be a news event from the Headlines line'), 'drivers must cite news');
+  assert.ok(en.includes("Lead with the day's most important news event from the Headlines line"), 'overview leads with news');
+  assert.ok(en.includes('one of the 24h/7d range bounds, never the current price'), 'Level is a range bound');
+  assert.ok(en.includes('Cite every number EXACTLY as printed in the DATA'), 'no added precision');
+  const fa = buildFlagshipPrompt(s, 'fa');
+  assert.ok(fa.includes('At least one of the three drivers MUST be a news event from the Headlines line'), 'FA drivers must cite news');
+  assert.ok(fa.includes('one of the 24h/7d range bounds, never the current price'), 'FA Level is a range bound');
+});
+
+test('v6.1.28 news: one topic cluster cannot crowd out the day — cap 2 per topic, widened keywords, entities decoded', async () => {
+  const { buildMarketState } = await import('../src/state.js');
+  const coins = senderCoins();
+  const item = (title, hh) => `<item><title>${title}</title><pubDate>Fri, 05 Dec 2026 ${hh}:00:00 GMT</pubDate></item>`;
+  const rssCT = `<rss><channel>${item('From Bitcoin to Zcash: How Crypto Projects Are Moving to Go Quantum-Safe', '20')}${item('Bitcoin defends $50K as stocks ignore US jobs miss over Nvidia woes', '19:30')}${item('Why Metaplanet might sell Bitcoin to buy back its stock', '12')}</channel></rss>`;
+  const rssDecrypt = `<rss><channel>${item('Ethereum\u0027s next post-quantum test puts 65,536 validators on the clock', '19')}${item('Quantum security scare aside, don\u0027t forget the dollar and U.S. payrolls data', '18')}${item('Trump Media transfers $25M to cover margin call on Bitcoin-backed loan: Report', '11')}${item('Cathie Wood&#39;s ARK Buys $37 Million in Crypto Stocks, Bitcoin ETF as Market Crashes', '09')}</channel></rss>`;
+  const rssCD = `<rss><channel>${item('Bitcoin falls below $42,000, leaving leveraged traders and bitcoin-backed borrowers exposed', '10:30')}${item('OpenAI revenue said to fall short of target, sparking global AI selloff', '10')}</channel></rss>`;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('cointelegraph.com/rss')) return { ok: true, status: 200, json: async () => ({}), text: async () => rssCT };
+    if (u.includes('decrypt.co/feed')) return { ok: true, status: 200, json: async () => ({}), text: async () => rssDecrypt };
+    if (u.includes('coindesk.com/arc/outboundfeeds/rss')) return { ok: true, status: 200, json: async () => ({}), text: async () => rssCD };
+    return httpRes(200, stateDataRoute(u, coins));
+  };
+  try {
+    const s = await buildMarketState({ COINGECKO_API_KEY: 'test' });
+    const titles = (s.news || []).map((n) => n.title);
+    assert.equal(titles.filter((t) => /quantum/i.test(t)).length, 2, 'quantum cluster capped at 2 (third telling dropped)');
+    assert.ok(titles.some((t) => t.includes('Metaplanet')), 'Metaplanet survives the crowd-out');
+    assert.ok(titles.some((t) => t.includes('margin call')), 'Trump Media margin call kept (new keyword)');
+    assert.ok(titles.some((t) => t.includes('leveraged traders')), 'leveraged-trader liquidation story kept (new keyword)');
+    assert.ok(titles.some((t) => t.includes('OpenAI')), 'OpenAI revenue miss kept (new keyword)');
+    assert.ok(titles.some((t) => t.includes("Cathie Wood's ARK")), 'HTML entity decoded');
+    assert.ok(!titles.some((t) => t.includes('&#39;')), 'no raw entities reach the prompt');
+    assert.ok(titles.length <= 12, 'kept list bounded');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.28 digest: one-decimal percentages like the rich table, and the OI label carries no dead venue', async () => {
+  const { stateDigest } = await import('../src/ai.js');
+  const d = stateDigest(v6State());
+  assert.ok(d.includes('(24h -0.2%, 7d -3.1%)'), 'BTC line prints 1 decimal: ' + d.split('\n')[1]);
+  assert.ok(!d.includes('-0.20%') && !d.includes('-3.10%'), 'no 2-decimal percentages for the model to copy');
+  assert.ok(d.includes('Open Interest $650.00M'), 'OI label is venue-neutral');
+  assert.ok(!d.includes('Deribit OI'), 'no Deribit claim when the value may come from CoinGecko');
+});
+
+test('v6.1.28 news topics: the keyword that kept a headline, and every word it matches', async () => {
+  const { newsTopic, newsTopics } = await import('../src/state.js');
+  assert.equal(newsTopic('Why Metaplanet might sell Bitcoin to buy back its stock'), 'metaplanet');
+  assert.equal(newsTopic('OpenAI revenue said to fall short of target, sparking global AI selloff'), 'openai');
+  assert.equal(newsTopic('Trump Media transfers $25M to cover margin call on Bitcoin-backed loan: Report'), 'margin');
+  assert.equal(newsTopic('Bitcoin holds steady ahead of PMI'), null, 'no topic word → no topic');
+  assert.equal(newsTopic('Kraken parent Payward clears key hurdle to become U.S. crypto trust bank'), null, "'war' inside Payward is not a topic");
+  assert.deepEqual(newsTopics('US economy loses 6,000 jobs in November ahead of Fed rate decision'), ['fed', 'rate', 'job']);
+  assert.deepEqual(newsTopics('Binance announces post-quantum upgrade for blockchain security'), ['binance', 'quantum']);
 });

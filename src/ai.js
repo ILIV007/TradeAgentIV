@@ -2,6 +2,7 @@
 import { GEMINI_URL, GEMINI_FALLBACK_URL, OPENROUTER_URL, GROQ_URL, COINS } from './config.js';
 import { fetchWithTimeout, cleanMarkdown, fmt, getShortModelName, hashPrompt } from './utils.js';
 import { getConfig, setConfig } from './store.js';
+import { newsTopics } from './state.js';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 10. AI CACHE & CIRCUIT BREAKER — [FIX v4.2.7] ADDED MISSING FUNCTIONS
@@ -718,35 +719,56 @@ export { getAIAnalysis, getLastAIFailureReasons, getLastAIValidation, testGemini
 // from the Market State, ranked driver, invalidation line mandatory.
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+// How many of the kept headlines the prompt shows (and the validator's
+// headline corpus covers). Dec 5 21:00 showed 4 and the day's stories were
+// crowded out by one cluster; 6 spans the day without bloating the prompt.
+const SHOWN_HEADLINES = 6;
+// Topic words of the headlines the prompt actually shows (via newsTopics).
+// A driver "covers the news" when it names one of these stems.
+function headlineTopics(s) {
+  const words = [];
+  for (const n of (s.news || []).slice(0, SHOWN_HEADLINES)) {
+    for (const t of newsTopics(n.title || '')) if (!words.includes(t)) words.push(t);
+  }
+  return words;
+}
+
 function stateDigest(s) {
   const btc = s.prices.find((c) => c.id === 'bitcoin') || {};
   const eth = s.prices.find((c) => c.id === 'ethereum') || {};
+  // One decimal, like the rich table: the digest used fmt.pct (2 decimals),
+  // so the model faithfully copied 27.15% / 12.11% into the prose while the
+  // table printed -27.1% / -12.1% (Dec 5 21:00). The DATA's own precision
+  // is what the model cites, so the DATA must print the table's precision.
+  const p1 = (v) => `${(v || 0) >= 0 ? '+' : ''}${(v || 0).toFixed(1)}%`;
   const lines = [];
   lines.push(`REGIME: ${s.regime.label} (score ${s.regime.score}/100) — drivers: ${s.regime.reasons.join('; ')}`);
-  lines.push(`BTC $${fmt.price(btc.current_price)} (24h ${fmt.pct(btc.price_change_percentage_24h)}, 7d ${fmt.pct(btc.price_change_percentage_7d_in_currency)}) · ETH $${fmt.price(eth.current_price)} (24h ${fmt.pct(eth.price_change_percentage_24h)})`);
+  lines.push(`BTC $${fmt.price(btc.current_price)} (24h ${p1(btc.price_change_percentage_24h)}, 7d ${p1(btc.price_change_percentage_7d_in_currency)}) · ETH $${fmt.price(eth.current_price)} (24h ${p1(eth.price_change_percentage_24h)})`);
   // The range bounds are already in the validator's corpus (s._levels) but
   // were never printed here, so the model could not see them and invented
   // levels like $48k/$63k that the validator then rejected (Dec 1 + Dec 4).
   const lv = s._levels;
   if (lv) lines.push(`Range 24h: $${fmt.price(lv.l24)} – $${fmt.price(lv.h24)} · Range 7d: $${fmt.price(lv.l7)} – $${fmt.price(lv.h7)}`);
   const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
-  lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green · Best ${sorted[0]?.id} ${fmt.pct(sorted[0]?.price_change_percentage_24h)} · Weakest ${sorted[sorted.length - 1]?.id} ${fmt.pct(sorted[sorted.length - 1]?.price_change_percentage_24h)}`);
+  lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green · Best ${sorted[0]?.id} ${p1(sorted[0]?.price_change_percentage_24h)} · Weakest ${sorted[sorted.length - 1]?.id} ${p1(sorted[sorted.length - 1]?.price_change_percentage_24h)}`);
   lines.push(`Dominance ${Number(s.global.btcDominance || 0).toFixed(1)}% · Market cap ${fmt.cap(s.global.marketCap)} · Volume 24h ${fmt.vol(s.global.volume24h)}`);
   lines.push(`Fear & Greed ${s.fearGreed.now} (yesterday ${s.fearGreed.yday})`);
   const d = s.derivatives || {};
-  const f = (v) => (v != null ? fmt.pct(v) : '—');
-  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Deribit OI ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${fmt.pct(d.oiDeltaPct)})` : ''} · DVOL ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
+  const f = (v) => (v != null ? p1(v) : '—');
+  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Open Interest ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${p1(d.oiDeltaPct)})` : ''} · DVOL ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
   if (s.onchain) lines.push(`On-chain: fast fee ${s.onchain.feeFast ?? '—'} sat/vB · hashrate ${s.onchain.hashrateEHs != null ? Number(s.onchain.hashrateEHs).toFixed(1) : '—'} EH/s`);
-  if (s.defi) lines.push(`Liquidity: DeFi TVL ${fmt.cap(s.defi.tvl)}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${fmt.pct(s.defi.stableDelta7dPct)})` : ''));
+  if (s.defi) lines.push(`Liquidity: DeFi TVL ${fmt.cap(s.defi.tvl)}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${p1(s.defi.stableDelta7dPct)})` : ''));
   if (s.macro?.nextHighImpact) { const e = s.macro.nextHighImpact; lines.push(`Next high-impact macro: ${e.title} (${e.country}) at ${new Date(e.ts).toISOString()} · forecast ${e.forecast || '—'} · previous ${e.previous || '—'}`); }
-  if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, 4).map((n) => `[${n.src}] ${n.title}`).join(' | '));
+  if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, SHOWN_HEADLINES).map((n) => `[${n.src}] ${n.title}`).join(' | '));
   return lines.join('\n');
 }
 
 const GROUND_RULES = `HARD RULES:
 - Use ONLY numbers that appear in the DATA block. Never invent a price, level, percentage or figure. If a number is not in the DATA, do not write it.
+- Cite every number EXACTLY as printed in the DATA (same value, same rounding — never add decimal places or precision the DATA does not show).
 - The DATA lists no per-coin market cap or 24h volume — never cite one. Cite only the figures shown (prices, changes, global cap/volume, funding, OI, TVL, F&G).
 - No price predictions. Ever. Speak in scenarios with triggers taken from the DATA.
+- Scenario Levels are range bounds from the DATA (a 24h or 7d high/low) — never the current price. A level equal to the current price is not a trigger.
 - Your read must agree with the REGIME line; if you argue against it, say so explicitly and why.
 - Plain, literate, professional English. No hype, no emojis inside the analysis text.`;
 
@@ -765,16 +787,17 @@ Write the analysis in EXACTLY this format (keep the === markers, nothing before 
 ===VERDICT===
 One Persian sentence: the market's state and the single most important driver.
 ===OVERVIEW===
-3-4 Persian lines: what happened and why, led by the main driver. This is the heart of the post — be specific and insightful, not a data readout (the numbers table is shown separately).
+3-4 Persian lines: what happened and why, led by the main driver. Lead with the day's most important news event from the Headlines line — name it, give its number, and say what it means for the market; if the Headlines line is empty, lead with the main price driver. This is the heart of the post — be specific and insightful, not a data readout (the numbers table is shown separately).
 ===DRIVERS===
 Exactly 3 ranked drivers, one Persian line each, most important first, in this form:
 1. <driver> — <one short evidence clause with its number>
 2. ...
 3. ...
+At least one of the three drivers MUST be a news event from the Headlines line (cite the headline's number when it has one); the other drivers come from the price data.
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
-Level: a BTC price level from the DATA — the current price, the 24h range or the 7d range — or NONE
+Level: a BTC price level from the DATA — one of the 24h/7d range bounds, never the current price — or NONE
 Side: ABOVE, BELOW or NONE
 Text: (in Persian) the trigger (a level or scheduled event from the DATA) → the likely path if it fires.
 ===SCENARIO:BULL===
@@ -803,16 +826,17 @@ Write the analysis in EXACTLY this format (keep the === markers, nothing before 
 ===VERDICT===
 One line: the market's state and the single most important driver.
 ===OVERVIEW===
-3-4 lines: what happened and why, led by the main driver. This is the heart of the post — be specific and insightful, not a data readout (the numbers table is shown separately).
+3-4 lines: what happened and why, led by the main driver. Lead with the day's most important news event from the Headlines line — name it, give its number, and say what it means for the market; if the Headlines line is empty, lead with the main price driver. This is the heart of the post — be specific and insightful, not a data readout (the numbers table is shown separately).
 ===DRIVERS===
 Exactly 3 ranked drivers, one line each, most important first, in this form:
 1. <driver> — <one short evidence clause with its number>
 2. ...
 3. ...
+At least one of the three drivers MUST be a news event from the Headlines line (cite the headline's number when it has one); the other drivers come from the price data.
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
-Level: a BTC price level from the DATA — the current price, the 24h range or the 7d range — or NONE
+Level: a BTC price level from the DATA — one of the 24h/7d range bounds, never the current price — or NONE
 Side: ABOVE, BELOW or NONE
 Text: the trigger (a level or scheduled event from the DATA) → the likely path if it fires.
 ===SCENARIO:BULL===
@@ -934,7 +958,7 @@ function validateGrounded(text, s, extra = []) {
   const corpus = numericCorpus(s, extra);
   // Headline figures are shown in the DATA block too — a draft citing them
   // is grounded, not invented. (Only the headlines actually shown.)
-  for (const n of (s.news || []).slice(0, 4)) for (const x of extractNumbers(n.title || '')) corpus.push(x);
+  for (const n of (s.news || []).slice(0, SHOWN_HEADLINES)) for (const x of extractNumbers(n.title || '')) corpus.push(x);
   const bad = extractNumbers(text).filter((n) => !isGrounded(n, corpus));
   return { ok: bad.length === 0, bad };
 }
@@ -994,6 +1018,32 @@ function validateFlagship(text, s, lang = 'en') {
   const bull = p.scenarios.find((sc) => sc.kind === 'BULL');
   const bear = p.scenarios.find((sc) => sc.kind === 'BEAR');
   if (bull?.level != null && bear?.level != null && bull.level === bear.level) errors.push('bull and bear levels must differ');
+  // v6.1.28 (Dec 5 21:00): the flagship covered 0 of 4 shown headlines —
+  // drivers were all price-derived because nothing required news. When the
+  // DATA showed topic headlines, at least one ranked driver must name one.
+  // Persian drafts are exempt: the headline words are Latin and a Persian
+  // driver transliterates them, so word matching is unreliable there.
+  if (lang !== 'fa') {
+    const topics = headlineTopics(s);
+    if (topics.length) {
+      const driversText = p.drivers.join(' ').toLowerCase();
+      // Short stems need a trailing boundary too ('war' must not match
+      // "warning", 'sec' must not match "sector"); longer stems match by
+      // prefix ('metapl' can't false-match, and 'fed' must catch "Federal").
+      const stemRe = (w) => (w === 'war' || w === 'sec' ? new RegExp(`\\b${w}\\b`) : new RegExp(`\\b${w.slice(0, 6)}`));
+      if (!topics.some((t) => stemRe(t).test(driversText))) errors.push(`at least one driver must name a headline event from the DATA (headlines: ${topics.join(', ')})`);
+    }
+  }
+  // v6.1.28 (Dec 5 21:00): BASE level was the current price ($44,328), so
+  // it "triggered" at once. A scenario level must be a range bound — or,
+  // failing that, at least not the price the market is trading at now.
+  const btcNow = (s.prices || []).find((c) => c.id === 'bitcoin') || {};
+  const cur = btcNow.current_price;
+  const lv = s._levels;
+  const isBound = (l) => lv && [lv.h24, lv.l24, lv.h7, lv.l7].some((b) => b != null && Math.abs(l - b) / b <= 0.005);
+  for (const sc of p.scenarios) {
+    if (sc.level != null && cur && Math.abs(sc.level - cur) / cur <= 0.005 && !isBound(sc.level)) errors.push(`${sc.kind}: level must be a range bound, not the current price`);
+  }
   if (lang !== 'fa') {
     if (!/[؀-ۿ]/.test(p.persian)) errors.push('persian summary missing');
     for (const f of ['حکم', 'سطوح', 'سناریو', 'مراقبت']) if (!p.persian.includes(f)) errors.push(`persian summary missing field ${f}`);
