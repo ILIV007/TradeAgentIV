@@ -76,7 +76,43 @@ const NEWS_FEEDS = [
   ['CoinDesk', 'https://www.coindesk.com/arc/outboundfeeds/rss/'],
 ];
 const NEWS_HOT = /hack|exploit|cpi|fomc|federal reserve|rate (cut|hike)|inflation/i;
-const NEWS_KEEP = /fed|fomc|cpi|inflation|etf|sec\b|hack|exploit|tariff|liquidat|treasury|oil|war|rate|tether|usdt|buffett|berkshire|strategy|saylor|uniswap|\buni\b|nvidia|huang|bitwise|fireblocks|ripple|xrp|metaplanet|coinbase|binance|quantum/i;
+// Topic words (single source of truth): NEWS_KEEP is built from this list,
+// and newsTopic()/newsTopics() report which words a headline matched — the
+// flagship validator uses them to require a driver that names a headline
+// event. Dec 5 21:00: the filter missed the OpenAI revenue miss, the Trump
+// Media margin call and the leveraged-trader liquidation stories (no
+// keyword) — and 'war' as a bare substring kept a Kraken story only because
+// "Payward" contains it, so the short generic words carry boundaries.
+const NEWS_TOPIC_WORDS = ['fed\\w*', 'fomc', '\\bcpi\\b', 'inflation', '\\betfs?\\b', 'sec\\b', 'hack', 'exploit', 'tariff', 'liquidat', 'treasury', '\\boil\\b', '\\bwar\\b', '\\brates?\\b', 'tether', 'usdt', 'buffett', 'berkshire', 'strategy', 'saylor', 'uniswap', '\\buni\\b', 'nvidia', 'huang', 'bitwise', 'fireblocks', 'ripple', 'xrp', 'metaplanet', 'coinbase', 'binance', 'quantum', 'openai', 'anthropic', '\\bmargins?\\b', 'leverag', 'outflow', 'inflow', 'payroll', 'job\\w*'];
+const NEWS_KEEP = new RegExp(`(${NEWS_TOPIC_WORDS.join('|')})`, 'i');
+// Per-word matchers, precompiled: the filter's single regex can't say WHICH
+// words a headline matched, and the validator needs all of them.
+const TOPIC_RES = NEWS_TOPIC_WORDS.map((frag) => ({
+  word: frag.replace(/^\\b/, '').replace(/\\b$/, '').replace(/s\?$/, '').replace(/\\w\*$/, '').replace(/\?$/, ''),
+  re: new RegExp(frag, 'i'),
+}));
+// The topic word that kept this headline (leftmost match), or null — the
+// getNews diversity cap groups by this one word per headline.
+function newsTopic(title) {
+  const text = String(title || '');
+  let best = null;
+  for (const t of TOPIC_RES) {
+    const m = text.match(t.re);
+    if (m && (best === null || m.index < best.index)) best = { word: t.word, index: m.index };
+  }
+  return best ? best.word : null;
+}
+// Every topic word this headline matches — the flagship validator accepts a
+// driver naming ANY of them (a payrolls headline is 'fed' + 'rate' + 'job';
+// a driver citing the jobs number covers it).
+function newsTopics(title) {
+  const out = [];
+  for (const t of TOPIC_RES) if (t.re.test(title) && !out.includes(t.word)) out.push(t.word);
+  return out;
+}
+
+// RSS titles arrive with HTML entities (&#39; in the Dec 5 21:00 state).
+const decodeEntities = (t) => t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
 async function getNews() {
   const items = [];
@@ -86,12 +122,23 @@ async function getNews() {
       if (!r.ok) return;
       const xml = await r.text();
       for (const m of xml.matchAll(/<item>[\s\S]*?<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>[\s\S]*?<pubDate>([\s\S]*?)<\/pubDate>/g)) {
-        const title = m[1].replace(/<[^>]+>/g, '').trim();
+        const title = decodeEntities(m[1].replace(/<[^>]+>/g, '').trim());
         if (title && NEWS_KEEP.test(title)) items.push({ title, src, ts: Date.parse(m[2]) || 0, impact: NEWS_HOT.test(title) ? 'high' : 'normal' });
       }
     } catch (e) { console.error('[STATE] RSS', src, e.message); }
   }));
-  return items.sort((a, b) => b.ts - a.ts).slice(0, 8);
+  // Dec 5 21:00: the 8 freshest matches were one cluster (quantum x3) and
+  // crowded out the Dec-4 Metaplanet / payrolls / Nvidia stories. Cap each
+  // topic at 2 so the kept list spans the day's stories, not one cluster.
+  const perTopic = {};
+  const out = [];
+  for (const it of items.sort((a, b) => b.ts - a.ts)) {
+    const topic = newsTopic(it.title) || 'misc';
+    perTopic[topic] = (perTopic[topic] || 0) + 1;
+    if (perTopic[topic] <= 2) out.push(it);
+    if (out.length >= 12) break;
+  }
+  return out;
 }
 
 async function getBtcSpark(env) {
@@ -157,7 +204,10 @@ async function buildMarketState(env, prev = null) {
   ]);
 
   const g = globalData?.data || {};
-  const oiUsd = deribit?.oiUsd ?? null;
+  // Deribit is dead from the Worker (oiUsd null on the Dec 5 21:00 tick and
+  // the ticks after), while the CoinGecko /derivatives row fetched in this
+  // same build carries Binance-perp OI — use it instead of printing '—'.
+  const oiUsd = deribit?.oiUsd ?? futBtc?.openInterest ?? null;
   const prevOi = prev?.derivatives?.oiUsd ?? null;
   const s = {
     ts: Date.now(),
@@ -199,4 +249,4 @@ function sparkLevels(points) {
   return { h24: mm(last24).high, l24: mm(last24).low, h7: mm(points).high, l7: mm(points).low };
 }
 
-export { buildMarketState, computeRegime, sparkLevels, getMacro as getMacroEvents };
+export { buildMarketState, computeRegime, sparkLevels, getMacro as getMacroEvents, newsTopic, newsTopics };
