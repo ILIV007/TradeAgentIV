@@ -817,7 +817,7 @@ test('v6.1.6 chain: Groq answers when its secret exists', async () => {
 });
 
 test('v6.1.6 chain: a Gemini geo-block skips the remaining Gemini steps', async () => {
-  const { getAIAnalysis, getLastAIFailureReasons } = await import('../src/ai.js');
+  const { getAIAnalysis, getLastAIFailureReasons, __resetGeminiGeoBlock } = await import('../src/ai.js');
   const realFetch = globalThis.fetch;
   const seen = [];
   globalThis.fetch = async (url) => {
@@ -834,7 +834,7 @@ test('v6.1.6 chain: a Gemini geo-block skips the remaining Gemini steps', async 
     assert.ok(seen.some((u) => u.includes('gemini-3.5-flash-lite')));
     assert.ok(!seen.some((u) => u.includes('gemini-3.6-flash')), '3.6 must be skipped after a geo-block');
     assert.ok(getLastAIFailureReasons().join(' ').includes('geo-blocked'));
-  } finally { globalThis.fetch = realFetch; }
+  } finally { globalThis.fetch = realFetch; __resetGeminiGeoBlock(); }
 });
 
 test('v6.1.17 raw guard: a 62-char Nemotron stub falls through to Gemma instead of stopping the chain', async () => {
@@ -1695,13 +1695,19 @@ test('v6.1.24 dedup: a falsy result does not stamp, a truthy one does', async ()
   assert.equal(runs, 3);
 });
 
-test('v6.1.24 flagship: the retry runs after an attempt-1 rejection and posts (Dec 4 13:00 shape)', async () => {
+test('v6.1.26 flagship: the retry still runs when attempt 1 returns nothing (invalid draft, no completion)', async () => {
+  // The Dec 4 13:00 shape (truncated draft) is now repaired in place by
+  // the v6.1.26 completion path, so it no longer reaches the retry — see
+  // the v6.1.26 E2E test below. The retry now runs only when attempt 1's
+  // whole chain returns nothing: here Nemotron returns a COMPLETE draft
+  // with a bad BASE lean (invalid, not truncated → no completion), and the
+  // Gemma/free fallbacks return garbage whose completion never validates.
   const { sendChannelFlagship } = await import('../src/senders.js');
   const coins = senderCoins();
   const kv = makeKVStub();
   const tg = [];
   let orCalls = 0;
-  const truncDraft = flagshipE2EDraft.split('===INVALIDATION===')[0].trim();
+  const invalidDraft = flagshipE2EDraft.replace('Lean: FLAT', 'Lean: SIDEWAYS');
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, options = {}) => {
     const u = String(url);
@@ -1709,11 +1715,16 @@ test('v6.1.24 flagship: the retry runs after an attempt-1 rejection and posts (D
     if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
     if (u.includes('generativelanguage.googleapis.com')) return httpRes(400, {});
     if (u.includes('openrouter.ai')) {
+      const body = JSON.parse(options.body);
+      const content = body.messages[0].content;
+      // A completion call never produces a valid draft in this scenario.
+      if (content.includes('CUT-OFF')) return httpRes(200, { choices: [{ message: { content: 'x'.repeat(150) }, finish_reason: 'stop' }] });
       orCalls++;
-      // Attempt 1: truncated draft (the Dec 4 shape) → rejected.
-      // Attempt 2 (Nemotron skipped): a full draft from the next provider.
-      const content = orCalls === 1 ? truncDraft : flagshipE2EDraft;
-      return httpRes(200, { choices: [{ message: { content }, finish_reason: 'stop' }] });
+      if (body.model.includes('nemotron')) {
+        // Attempt 1: invalid draft; attempt 2: the full valid draft.
+        return httpRes(200, { choices: [{ message: { content: orCalls === 1 ? invalidDraft : flagshipE2EDraft }, finish_reason: 'stop' }] });
+      }
+      return httpRes(200, { choices: [{ message: { content: 'x'.repeat(150) }, finish_reason: 'stop' }] });
     }
     return httpRes(200, stateDataRoute(u, coins));
   };
@@ -1727,5 +1738,86 @@ test('v6.1.24 flagship: the retry runs after an attempt-1 rejection and posts (D
     assert.equal(att.attempt, 2, 'the post came from attempt 2');
     const rej = JSON.parse(await kv.get('flagship:lastRejected'));
     assert.ok(rej && rej.attempt === 1, 'the attempt-1 rejection record survives');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.26 chain: a truncated Gemini draft is completed in place instead of burning the attempt', async () => {
+  // Dec 5 13:00, live: Gemini returned a 700-char flagship draft cut
+  // mid-sentence ("The Fear and") and raw mode accepted it as chain
+  // success, so the chain stopped and the attempt died on validation.
+  // With a caller validator the chain completes the draft with the same
+  // provider and returns the joined, valid text.
+  const { getAIAnalysis, validateFlagship, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock(); // the geo-block test's memo is module-level; a clean slate for Gemini here
+  const s = v6State();
+  const validateDraft = (text) => {
+    const v = validateFlagship(text, s);
+    const truncated = !text.includes('===PERSIAN===') && !v.errors.some((e) => e.includes('ungrounded') || e.includes('typo'));
+    return { ok: v.ok, truncated, errors: v.errors };
+  };
+  const partial = flagshipDraft.split('===SCENARIOS===')[0].trim();
+  const tail = flagshipDraft.slice(flagshipDraft.indexOf('===SCENARIOS==='));
+  assert.ok(!validateDraft(partial).ok && validateDraft(partial).truncated, 'the fixture partial must read as truncated');
+  const realFetch = globalThis.fetch;
+  let geminiCalls = 0;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.includes('generativelanguage')) {
+      geminiCalls++;
+      const body = JSON.parse(options.body).contents[0].parts[0].text;
+      return geminiRes(body.includes('CUT-OFF') ? tail : partial);
+    }
+    throw new Error('unexpected ' + u);
+  };
+  try {
+    const env = { ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' };
+    const r = await getAIAnalysis(env, 'test prompt', { raw: true, validateDraft });
+    assert.ok(r && r.source === 'Gemini', JSON.stringify(r));
+    assert.ok(validateFlagship(r.text, s).ok, 'the joined draft must validate');
+    assert.ok(r.text.includes('===PERSIAN==='), 'the tail sections must be present');
+    assert.equal(geminiCalls, 2, 'initial draft + one completion, then the chain stops');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.26 flagship: Gemini 503 + Workers AI timeout + truncated Nemotron draft still posts (Dec 5 13:00 shape)', async () => {
+  // Dec 5 13:00, live: attempt 1 was Gemini 503 → Workers AI 15s timeout →
+  // Nemotron draft (rejected, errors lost); attempt 2 was Gemini's 700-char
+  // draft cut mid-sentence, which raw mode accepted as chain success and
+  // the attempt died on validation. With in-chain validation the truncated
+  // Nemotron draft is completed in place and the slot posts from attempt 1.
+  const { sendChannelFlagship } = await import('../src/senders.js');
+  const { getLastAIFailureReasons, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock(); // the geo-block test's memo is module-level; a clean slate for Gemini here
+  const coins = senderCoins();
+  const kv = makeKVStub();
+  const tg = [];
+  const cutAt = '57.5% with price';
+  const partial = flagshipE2EDraft.split(cutAt)[0];
+  const tail = cutAt + flagshipE2EDraft.split(cutAt)[1];
+  let orCalls = 0;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.includes('getStickerSet')) return httpRes(200, { ok: true, result: { name: 'TradeAgentIVstickers', stickers: [] } });
+    if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
+    if (u.includes('generativelanguage.googleapis.com')) return httpRes(503, 'capacity');
+    if (u.includes('openrouter.ai')) {
+      orCalls++;
+      const content = JSON.parse(options.body).messages[0].content;
+      return httpRes(200, { choices: [{ message: { content: content.includes('CUT-OFF') ? tail : partial }, finish_reason: 'stop' }] });
+    }
+    return httpRes(200, stateDataRoute(u, coins));
+  };
+  try {
+    const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', ALERTS_KV: kv, GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o', COINGECKO_API_KEY: 'test', AI: { run: async () => { throw new Error('Timeout after 15000ms'); } } };
+    await sendChannelFlagship(env);
+    assert.ok(orCalls >= 2, 'Nemotron initial draft + completion');
+    assert.ok(JSON.stringify(tg.filter((b) => String(b.chat_id) === '-100123')).includes('orderly tape'), 'the completed draft posts to the channel');
+    assert.ok(!tg.some((b) => String(b.chat_id) === '999'), 'no admin failure notify');
+    const att = JSON.parse(await kv.get('flagship:lastAttempt'));
+    assert.ok(att && att.ok === true, 'attempt record is success');
+    assert.equal(att.attempt, 1, 'the post came from attempt 1 — no retry needed');
+    const reasons = getLastAIFailureReasons().join(' ');
+    assert.ok(reasons.includes('503') && reasons.includes('Timeout after 15000ms'), 'the attempt-1 provider failures stay in the diagnostics');
   } finally { globalThis.fetch = realFetch; }
 });
