@@ -3,6 +3,14 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.27] — 2026-12-05
+
+### Changed — Fear & Greed now comes from CoinGecko /global (owner-approved free switch, Dec 5)
+- **CoinGecko `/global` is the F&G source; Alternative.me is fallback only.** CoinGecko officially added `fear_and_greed_index` to GET /global on all plans including free Demo (changelog 2026-10-28); the live field was verified twice (Dec 4: 12 extreme_fear; Dec 5: 15 extreme_fear, keyless). No Analyst purchase — the $82.53/mo plan and code APIBFCM26 are NOT used.
+- **`getFearGreed(env, globalData)`:** when the caller passes its already-fetched `/global` response the field rides along with zero extra fetches (state build, daily, prices); otherwise one direct `/global` fetch. The free endpoint returns only today's value, so yesterday's comes from a two-slot KV cache (`fng:today` / `fng:yday`, rolled when the stored day differs, idempotent within a day). Both paths return the same `{data: [{value, value_classification, timestamp}, {value, value_classification}]}` shape, so all consumers (`buildDaily`, `buildFng`, `bot.js`, state `fearGreed.now/yday/label`) are untouched; CoinGecko sentiment snake_case maps to Title Case.
+- **Expected, not a bug:** CoinGecko's F&G methodology differs from Alternative.me's, so the printed number WILL differ from what the channel printed before.
+- **Regression guards.** Five new tests: field-in-globalData used with zero fetches; KV yesterday rollover + same-day idempotency; Alternative.me fallback when the field is absent everywhere; sentiment mapping; an end-to-end F&G post showing the CoinGecko value and the cached yesterday. Existing tests keep passing through the fallback (their fixtures carry no CoinGecko field, so yesterday stays 55 and the grounding corpus is unchanged).
+
 ## [6.1.26] — 2026-12-05
 
 ### Fixed — the Dec 5 13:00 flagship died on a truncated draft (owner order: fix it completely, architecture changes allowed)
