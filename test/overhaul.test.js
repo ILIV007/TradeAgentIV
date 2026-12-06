@@ -314,6 +314,210 @@ test('v6 flagship: structure + grounding validation and parsing', async () => {
   assert.ok(p.verdict.includes('range-bound') && p.invalidation.includes('invalidates'));
 });
 
+// v6.1.29 (Dec 6 13:00): the REAL rejected draft + the REAL 13:00 state
+// Copied verbatim from KV flagship:lastRejected (13:03:33 Tehran) and the
+// 13:00 state snapshot. The draft is the Nemotron output that killed the
+// flagship; the state is what the validator grounded it against. These
+// fixtures pin the root cause: the ONLY error is the invalidation's
+// invented F&G threshold 50 - one bad VALUE, not fifty ungrounded numbers.
+const dec6_1300State = () => ({
+  ts: 1796549449747, source: "CoinGecko",
+  prices: [
+    { id: 'bitcoin', current_price: 44025, price_change_percentage_24h: -1.02806, price_change_percentage_7d_in_currency: -25.9314, price_change_percentage_30d_in_currency: -41.8137 },
+    { id: 'ethereum', current_price: 1396.78, price_change_percentage_24h: 0.38128, price_change_percentage_7d_in_currency: -15.1921, price_change_percentage_30d_in_currency: -37.2552 },
+    { id: 'binancecoin', current_price: 438.73, price_change_percentage_24h: -0.38239, price_change_percentage_7d_in_currency: -20.2056, price_change_percentage_30d_in_currency: -36.2722 },
+    { id: 'ripple', current_price: 0.742117, price_change_percentage_24h: -1.1385, price_change_percentage_7d_in_currency: -20.2426, price_change_percentage_30d_in_currency: -37.3584 },
+    { id: 'solana', current_price: 58.88, price_change_percentage_24h: 3.61043, price_change_percentage_7d_in_currency: -16.6061, price_change_percentage_30d_in_currency: -34.2037 },
+    { id: 'tron', current_price: 0.258682, price_change_percentage_24h: 0.3205, price_change_percentage_7d_in_currency: -13.9261, price_change_percentage_30d_in_currency: -18.8223 },
+    { id: 'hyperliquid', current_price: 60.62, price_change_percentage_24h: 4.36391, price_change_percentage_7d_in_currency: -4.0362, price_change_percentage_30d_in_currency: -22.1697 },
+    { id: 'dogecoin', current_price: 0.04589345, price_change_percentage_24h: 0.70277, price_change_percentage_7d_in_currency: -18.7875, price_change_percentage_30d_in_currency: -36.0816 },
+    { id: 'chainlink', current_price: 7.35, price_change_percentage_24h: -1.8941, price_change_percentage_7d_in_currency: -20.5816, price_change_percentage_30d_in_currency: -31.5014 },
+    { id: 'cardano', current_price: 0.12278, price_change_percentage_24h: 0.9202, price_change_percentage_7d_in_currency: -14.2608, price_change_percentage_30d_in_currency: -32.9555 },
+    { id: 'near', current_price: 2.84, price_change_percentage_24h: 1.42745, price_change_percentage_7d_in_currency: -3.021, price_change_percentage_30d_in_currency: -22.9449 },
+    { id: 'tether-gold', current_price: 3755.45, price_change_percentage_24h: 0.09111, price_change_percentage_7d_in_currency: 2.8364, price_change_percentage_30d_in_currency: -7.134 },
+    { id: 'litecoin', current_price: 32.86, price_change_percentage_24h: -3.31741, price_change_percentage_7d_in_currency: -24.4588, price_change_percentage_30d_in_currency: -37.2066 },
+    { id: 'avalanche-2', current_price: 5.44, price_change_percentage_24h: -0.12242, price_change_percentage_7d_in_currency: -15.2891, price_change_percentage_30d_in_currency: -34.048 },
+    { id: 'sui', current_price: 0.568489, price_change_percentage_24h: 1.05921, price_change_percentage_7d_in_currency: -12.8739, price_change_percentage_30d_in_currency: -33.9339 },
+    { id: 'uniswap', current_price: 3.85, price_change_percentage_24h: 1.57749, price_change_percentage_7d_in_currency: -17.3045, price_change_percentage_30d_in_currency: -45.3291 },
+    { id: 'the-open-network', current_price: 0.772063, price_change_percentage_24h: 6.51087, price_change_percentage_7d_in_currency: -18.588, price_change_percentage_30d_in_currency: -29.06 },
+    { id: 'hedera-hashgraph', current_price: 0.04924447, price_change_percentage_24h: 10.50971, price_change_percentage_7d_in_currency: -5.7139, price_change_percentage_30d_in_currency: -28.4566 },
+    { id: 'shiba-inu', current_price: 3.09e-06, price_change_percentage_24h: 3.6421, price_change_percentage_7d_in_currency: -13.2851, price_change_percentage_30d_in_currency: -32.7943 },
+    { id: 'bittensor', current_price: 149.19, price_change_percentage_24h: 2.4924, price_change_percentage_7d_in_currency: -17.7069, price_change_percentage_30d_in_currency: -32.3706 },
+    { id: 'pepe', current_price: 3.17e-06, price_change_percentage_24h: 13.95844, price_change_percentage_7d_in_currency: -7.0188, price_change_percentage_30d_in_currency: -37.1242 },
+    { id: 'polkadot', current_price: 0.512375, price_change_percentage_24h: 2.21928, price_change_percentage_7d_in_currency: -19.6254, price_change_percentage_30d_in_currency: -44.6381 },
+    { id: 'arbitrum', current_price: 0.104067, price_change_percentage_24h: 4.62212, price_change_percentage_7d_in_currency: -7.1193, price_change_percentage_30d_in_currency: -38.0143 },
+    { id: 'polygon-ecosystem-token', current_price: 0.060481, price_change_percentage_24h: 0.76084, price_change_percentage_7d_in_currency: -20.1297, price_change_percentage_30d_in_currency: -35.666 },
+    { id: 'render-token', current_price: 1.014, price_change_percentage_24h: -3.10036, price_change_percentage_7d_in_currency: -22.4379, price_change_percentage_30d_in_currency: -33.3696 },
+    { id: 'cosmos', current_price: 0.982235, price_change_percentage_24h: 1.00409, price_change_percentage_7d_in_currency: -16.2212, price_change_percentage_30d_in_currency: -30.5828 },
+    { id: 'injective-protocol', current_price: 5.14, price_change_percentage_24h: 6.57902, price_change_percentage_7d_in_currency: -17.1554, price_change_percentage_30d_in_currency: -37.7667 },
+    { id: 'aptos', current_price: 0.340641, price_change_percentage_24h: 5.61852, price_change_percentage_7d_in_currency: -10.3484, price_change_percentage_30d_in_currency: -44.8779 },
+    { id: 'fetch-ai', current_price: 0.094646, price_change_percentage_24h: -3.16104, price_change_percentage_7d_in_currency: -21.6535, price_change_percentage_30d_in_currency: -35.5291 },
+    { id: 'bonk', current_price: 1.76e-06, price_change_percentage_24h: 0.69054, price_change_percentage_7d_in_currency: -14.7349, price_change_percentage_30d_in_currency: -38.9934 },
+    { id: 'optimism', current_price: 0.062431, price_change_percentage_24h: -0.32095, price_change_percentage_7d_in_currency: -8.8448, price_change_percentage_30d_in_currency: -40.7062 },
+    { id: 'dogwifcoin', current_price: 0.120733, price_change_percentage_24h: 5.30807, price_change_percentage_7d_in_currency: -8.5081, price_change_percentage_30d_in_currency: -26.4625 },
+  ],
+  global: { marketCap: 1642445213545.8481, volume24h: 154751236414.29178, btcDominance: 53.86518440204268 },
+  fearGreed: { now: 15, yday: 15, label: "Extreme Fear" },
+  derivatives: { fundingBtc: 0.4285, fundingEth: 0.8823, fundingSol: 0.8812, oiUsd: 5162759528.78, oiDeltaPct: 0.21251438199497413, dvol: null },
+  onchain: { feeFast: 2, feeHalfHour: 1, hashrateEHs: 967.1582676401779 },
+  defi: { tvl: 57368486428.75789, stableSupply: null, stableDelta7dPct: null },
+  macro: { today: [], nextHighImpact: null, ahead: [] },
+  news: [
+    { title: "OpenAI, Anthropic say cryptography has weaknesses but faces no immediate threat", src: 'CoinTelegraph', ts: 1796542800000, impact: 'normal' },
+    { title: "Bitcoin rebounds to $44,600 as OpenAI, Anthropic downplay encryption threat", src: 'CoinDesk', ts: 1796493360000, impact: 'normal' },
+    { title: "Ripple CEO Says 2028 'No Longer Soon Enough' for Quantum-Safe XRP", src: 'Decrypt', ts: 1796490062000, impact: 'normal' },
+    { title: "If an AI Helps Hack Your Company, Who Pays? Big Companies Don’t Really Know", src: 'Decrypt', ts: 1796486462000, impact: 'normal' },
+    { title: "Binance announces post-quantum upgrade for blockchain security", src: 'CoinTelegraph', ts: 1796480580000, impact: 'normal' },
+    { title: "From Bitcoin to Zcash: How Crypto Projects Are Moving to Go Quantum-Safe", src: 'Decrypt', ts: 1796479264000, impact: 'normal' }
+  ],
+  regime: { label: "CAPITULATION", score: 11, reasons: ["BTC 7d -25.9%", "Fear & Greed 15", "Funding hot at 0.428%"] },
+  _levels: { h24: 44362.52145378093, l24: 41334.39356005392, h7: 61242.974320409565, l7: 41334.39356005392 },
+});
+
+const dec6_1300Draft = `===VERDICT===
+Capitulation regime driven by BTC's 25.9% weekly plunge and extreme fear (F&G 15).
+
+===OVERVIEW===
+Headline 2 (CoinDesk) reports Bitcoin rebounding to $44,600 as OpenAI and Anthropic downplay immediate quantum encryption threats, easing a narrative that likely amplified the sell-off. Despite the relief headline, BTC remains down 25.9% on the week, with the 24h range ($41,334–$44,363) still framing a consolidation inside the 7d range ($41,334–$61,243). Breadth shows 23/32 assets green and funding stays hot (BTC +0.4%, ETH +0.9%), suggesting aggressive longs are paying up but lack spot conviction to break the 24h high.
+
+===DRIVERS===
+1. Quantum threat narrative easing — Headline 2 cites OpenAI/Anthropic downplaying encryption risk, coinciding with BTC rebound to $44,600
+2. BTC weekly collapse — 7d change -25.9%
+3. Extreme fear persists — Fear & Greed index at 15 (unchanged from yesterday)
+
+===SCENARIOS===
+===SCENARIO:BASE===
+Lean: FLAT
+Level: $41,334
+Side: BELOW
+Text: Break below $41,334 (24h/7d low) → extends capitulation; hold above → range-bound consolidation between $41,334 and $44,363
+
+===SCENARIO:BULL===
+Lean: UP
+Level: $44,363
+Side: ABOVE
+Text: Reclaim above $44,363 (24h high) → relief rally toward $61,243 (7d high)
+
+===SCENARIO:BEAR===
+Lean: DOWN
+Level: $41,334
+Side: BELOW
+Text: Break below $41,334 (24h/7d low) → capitulation accelerates with no visible support in DATA
+
+===WATCH===
+BTC 24h low $41,334 and daily Fear & Greed update
+
+===INVALIDATION===
+Fear & Greed index rises above 50, exiting extreme fear
+
+===PERSIAN===
+حکم: بازار در حالت تسلیم (Capitulation) است با ترس شدید و افت ۲۵.۹٪ هفتگی بیت‌کوین.
+سطوح: حمایت کلیدی $۴۱,۳۳۴ (کمینه ۲۴س/۷ر) · مقاومت نزدیک $۴۴,۳۶۳ (بیشینه ۲۴س) · سقف هفتگی $۶۱,۲۴۳
+سناریو: پایه: نوسان در رنج $۴۱,۳۳۴–$۴۴,۳۶۳؛ شکست $۴۱,۳۳۴ → ادامه تسلیم؛ صعودی: بازیابی بالای $۴۴,۳۶۳ → رالی به سمت $۶۱,۲۴۳؛ نزولی: شکست $۴۱,۳۳۴ → شتاب نزول بدون حمایت مشخص.
+مراقبت: کمینه ۲۴ساعته $۴۱,۳۳۴ و بروزرسانی روزانه Fear & Greed`;
+
+test('v6.1.29 flagship: the real Dec 6 13:00 draft fails on exactly one number — the invalidation 50', async () => {
+  const { validateFlagship } = await import('../src/ai.js');
+  const s = dec6_1300State();
+  const v = validateFlagship(dec6_1300Draft, s);
+  assert.equal(v.ok, false, 'the live draft was rejected');
+  // The notice read "ungrounded numbers: 50" — one bad VALUE, bracketed so
+  // it can never be misread as a count of fifty again. Nothing else failed:
+  // the draft met every Round 4 criterion (news-led overview, news driver,
+  // range-bound levels, 1-decimal numbers, full Persian summary).
+  assert.deepEqual(v.errors, ['ungrounded numbers: [50]']);
+  // The same draft with a DATA-grounded invalidation (the 7d high from the
+  // DATA block) passes outright — the invalidation, not the draft, was bad.
+  const fixed = dec6_1300Draft.replace(
+    'Fear & Greed index rises above 50, exiting extreme fear',
+    'BTC reclaims $61,243 (the 7d high), breaking the capitulation range');
+  const fv = validateFlagship(fixed, s);
+  assert.ok(fv.ok, fv.errors.join('; '));
+});
+
+test('v6.1.29 flagship: Persian field check accepts Arabic Yeh/Kaf spellings, typo check still catches them', async () => {
+  const { validateFlagship } = await import('../src/ai.js');
+  const s = v6State();
+  // Dec 6 13:00 Gemini failed on a missing سناریو — the label may have
+  // been there in an Arabic spelling (ي instead of ی). The reader sees the
+  // same word, so the validator must too.
+  const arabicYeh = flagshipDraft.replace('سناریو:', 'سناریو:'.replace('ی', 'ي'));
+  const v = validateFlagship(arabicYeh, s);
+  assert.ok(v.ok, v.errors.join('; '));
+  // The typo check is normalized the same way: اتریش written with an
+  // Arabic Yeh is still caught, not smuggled past the validator.
+  const typoAr = flagshipDraft + '\n' + 'اتریش'.replace('ی', 'ي');
+  const tv = validateFlagship(typoAr, s);
+  assert.equal(tv.ok, false);
+  assert.ok(tv.errors.some((e) => e.includes('اتریش')), tv.errors.join('; '));
+});
+
+test('v6.1.29 flagship: prompt requires a DATA-grounded invalidation and all four Persian labels', async () => {
+  const { buildFlagshipPrompt } = await import('../src/ai.js');
+  const s = v6State();
+  const en = buildFlagshipPrompt(s, 'en');
+  assert.ok(en.includes('Never invent a threshold'), en);
+  assert.ok(en.includes('above 50'), en);
+  assert.ok(en.includes('ALL FOUR ARE MANDATORY'), en);
+  const fa = buildFlagshipPrompt(s, 'fa');
+  assert.ok(fa.includes('Never invent a threshold'), fa);
+  assert.ok(fa.includes('above 50'), fa);
+});
+
+test('v6.1.29 AI chain: a provider that sends headers then goes silent is aborted at the deadline', async () => {
+  const { getAIAnalysis, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock();
+  // Dec 6 13:00 attempt 1 ran ~115s against a 55s deadline — the per-step
+  // caps are min(cap, remain()), but nothing bounded the chain as a whole,
+  // and res.json() after a resolved fetch had no timeout at all. The
+  // chain-level AbortController must cut a hanging body read, not just a
+  // hanging request.
+  const kv = { get: async () => null, put: async () => {}, delete: async () => {} };
+  const env = { ALERTS_KV: kv, GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const signal = options.signal;
+    return {
+      ok: true, status: 200,
+      json: async () => {
+        if (signal?.aborted) throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+        await new Promise((_, rej) => signal?.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true }));
+        await new Promise(() => {});
+      },
+      text: async () => '',
+    };
+  };
+  try {
+    const t0 = Date.now();
+    const r = await getAIAnalysis(env, 'test prompt', { raw: true, deadline: Date.now() + 800 });
+    const dt = Date.now() - t0;
+    assert.equal(r, null, 'the chain returns null, not a hanging promise');
+    assert.ok(dt < 5000, `chain returned in ${dt}ms — it must die at its 800ms deadline, not hang`);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.29 flagship: failure notice shows attempt-1 reasons once, not twice', async () => {
+  const { buildFlagshipFailureDetail } = await import('../src/senders.js');
+  // Dec 6 13:00 the notice printed the Gemini + Workers AI failures twice:
+  // with no retry, `reasons` IS `firstReasons` (the chain never ran again).
+  const firstReasons = ['gemini-3.5-flash-lite: invalid draft (persian summary missing field سناریو)', 'workers-ai: Timeout after 15000ms'];
+  const attempt1 = buildFlagshipFailureDetail({
+    source: 'Nemotron', text: 'x'.repeat(1981), preview: '===VERDICT=== Capitulation regime', errors: ['ungrounded numbers: [50]'],
+    attempt: 1, firstReasons, reasons: firstReasons,
+  });
+  const geminiLines = attempt1.filter((l) => l.includes('gemini-3.5-flash-lite'));
+  assert.equal(geminiLines.length, 1, 'the Gemini failure appears once: ' + attempt1.join(' | '));
+  assert.ok(attempt1.includes('retry skipped: shared 120s budget exhausted'));
+  // When a retry actually ran, both attempts' reasons are shown.
+  const attempt2 = buildFlagshipFailureDetail({
+    source: 'Nemotron', text: 'x'.repeat(1981), preview: '===VERDICT=== Capitulation regime', errors: ['ungrounded numbers: [50]'],
+    attempt: 2, firstReasons, reasons: ['openrouter nemotron: invalid draft (ungrounded numbers: [50])'],
+  });
+  assert.ok(attempt2.some((l) => l.includes('gemini-3.5-flash-lite')));
+  assert.ok(attempt2.some((l) => l.includes('openrouter nemotron')));
+  assert.ok(!attempt2.includes('retry skipped: shared 120s budget exhausted'));
+});
+
 test('v6 rich builders render all four products in the approved pattern', async () => {
   const { buildRichMorningBrief, buildRichFlagship, buildRichEventFlash, buildRichWeekly } = await import('../src/rich.js');
   const { parseFlagship } = await import('../src/ai.js');

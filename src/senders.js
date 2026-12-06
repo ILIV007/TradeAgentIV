@@ -393,6 +393,23 @@ async function sendChannelMorningBrief(env, shared = null) {
   });
 }
 
+// v6.1.29: the failure-notice detail, kept pure so the Dec 6 13:00
+// duplication is regression-tested. When attempt 1 exhausted the budget
+// (no retry ran), `reasons` IS `firstReasons` — the chain never ran again,
+// so nothing reset the diagnostics — and appending both printed the
+// Gemini + Workers AI failures twice in the admin notice. The retry's
+// reasons are shown only when a retry actually ran (attempt 2).
+export function buildFlagshipFailureDetail({ source, text, preview, errors, attempt, firstReasons, reasons }) {
+  return [
+    `source: ${source || 'unknown'}`,
+    ...(text ? [`rejected draft: ${text.length} chars`, ...(preview ? [`preview: “${preview}”`] : [])] : ['AI returned no result']),
+    ...errors.slice(0, 3),
+    ...(attempt === 1 ? ['retry skipped: shared 120s budget exhausted'] : []),
+    ...firstReasons.slice(0, 2),
+    ...(attempt === 2 ? reasons.slice(0, 2) : []),
+  ];
+}
+
 async function sendChannelFlagship(env, shared = null) {
   ensureChannel(env);
   return await dedupSend(env, 'flagship', async () => {
@@ -419,8 +436,11 @@ async function sendChannelFlagship(env, shared = null) {
     // ran ~115s (Gemini 15s + Workers AI 25s + Nemotron 18s + fallbacks at
     // their caps), so the retry gate never opened and the tick died with
     // only a KV record. The retry now always gets >=60s.
+    // v6.1.29: 55s → 60s. Workers AI is 25s now (it timed out at 15s on
+    // the Dec 5 and Dec 6 13:00 flagships), and 15 + 25 + 18 = 58s fits
+    // 60s; the retry keeps exactly 60s of the 120s budget.
     const flagshipDeadline = Date.now() + 120000;
-    const attempt1Deadline = Date.now() + 55000;
+    const attempt1Deadline = Date.now() + 60000;
     let attempt = 1;
     // Per-tick trace: lastAttempt used to be written only on success, so a
     // failure left the Dec 3 21:00 record standing as if it were current.
@@ -482,14 +502,9 @@ async function sendChannelFlagship(env, shared = null) {
       const reasons = getLastAIFailureReasons();
       const errors = v?.errors?.length ? v.errors : firstErrors;
       const preview = text ? text.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
-      const detail = [
-        `source: ${result?.source || firstSource || 'unknown'}`,
-        ...(text ? [`rejected draft: ${text.length} chars`, ...(preview ? [`preview: “${preview}”`] : [])] : ['AI returned no result']),
-        ...errors.slice(0, 3),
-        ...(attempt === 1 ? ['retry skipped: shared 120s budget exhausted'] : []),
-        ...firstReasons.slice(0, 2),
-        ...reasons.slice(0, 2),
-      ];
+      const detail = buildFlagshipFailureDetail({
+        source: result?.source || firstSource, text, preview, errors, attempt, firstReasons, reasons,
+      });
       // Keep the rejected draft for inspection — the notice alone cannot show
       // whether the model stopped early (truncated) or skipped the sections.
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text || null, reasons: attempt === 2 ? [...firstReasons, ...reasons] : firstReasons, attempt }, 7 * 86400);

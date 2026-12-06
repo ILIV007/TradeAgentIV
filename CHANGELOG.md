@@ -3,6 +3,22 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.29] — 2026-12-06
+
+### Fixed — Dec 6 13:00 flagship failed validation, no post at all (Round 5)
+
+The 13:00 flagship died in attempt 1 and the retry never opened. Four separate root causes, each proven against the live evidence (KV `flagship:lastRejected` 13:03:33, the real 1981-char Nemotron draft, the real 13:00 state):
+
+- **"ungrounded numbers: 50" was ONE number, not fifty.** The validator prints bad VALUES; the value happened to be 50, which read like a count. The single bad number was the invalidation threshold "Fear & Greed rises above 50" — the model invented the canonical F&G neutral boundary, which is not in the DATA corpus. Fix: the prompt now requires the INVALIDATION to cite a number or level FROM THE DATA block (EN + FA prompts), with the 50 example as the forbidden case; the error message is now bracketed (`ungrounded numbers: [50]`) so a value can never be misread as a count again. The rejected draft otherwise passed every Round 4 criterion.
+- **Gemini "persian summary missing field سناریو".** The prompt required سناریو but never said all four labels are mandatory, and the validator's `.includes()` check missed Arabic-letter spellings (ي/ك vs ی/ک). Fix: the prompt now states all four labels are mandatory (draft rejected if any is missing) and to copy the labels exactly; the validator normalizes Arabic Yeh/Kaf/Alef Maksura to Persian before the field check and the `اتریش` typo check — judging content, not encoding.
+- **Workers AI 15s timeout (Dec 5 AND Dec 6 13:00).** qwen3.8-27b is a reasoning model on a long prompt; 15s (cut by v6.1.24 from 25s) is too tight. Fix: the Workers AI step cap is back to 25s (the pre-v6.1.24 value), attempt 1 is 60s (15 + 25 + 18 = 58 fits; the retry keeps exactly 60s of the 120s budget).
+- **Attempt 1 overran its 55s deadline by ≥60s, so the retry never opened.** Per-step caps are `min(cap, remain())`, but nothing bounded the chain as a whole. Fix: a chain-level hard wall — one AbortController + timer at the deadline in `getAIAnalysis`, threaded as a signal into `fetchWithTimeout` (which now combines an external signal with its internal timeout) and into the Gemini, Groq and OpenRouter steps including their completion callbacks (Workers AI needs none — its Promise.race already bounds it). The admin notice also no longer duplicates the attempt-1 reasons when no retry ran (the `reasons` array IS `firstReasons` then).
+
+### Tests
+
+- The real Dec 6 13:00 Nemotron draft + the real 13:00 state validate with exactly one error (`ungrounded numbers: [50]`), and pass once the invalidation cites a DATA level.
+- Persian field check accepts an Arabic-Yeh spelling of سناریو; the ungrounded error prints bracketed values; the chain aborts a hanging fetch at its deadline; the failure-notice detail shows attempt-1 reasons once, not twice.
+
 ## [6.1.28] — 2026-12-05
 
 ### Fixed — Flagship analysis covers the day's news instead of generic price/fear/breadth (Dec 5 21:00 covered 0 of 8 benchmarks)

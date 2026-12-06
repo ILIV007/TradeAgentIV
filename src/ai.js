@@ -209,6 +209,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
         contents: [{ parts: [{ text: prompt }] }],
         generationConfig: { temperature: 0.3, maxOutputTokens: 8192, ...(opts.thinkingLevel ? { thinkingConfig: { thinkingLevel: opts.thinkingLevel } } : {}) }
       }),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     }, opts.timeoutMs || 20000);
     
     if (!res.ok) {
@@ -238,7 +239,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
           const done = await finishDraft(name, text, opts.validateDraft, async () => {
             const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
             if (remain < 3000) return null;
-            return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}) });
+            return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}), ...(opts.signal ? { signal: opts.signal } : {}) });
           }, 'Gemini');
           if (done) {
             console.log(`[AI] ${name} SUCCESS (raw, validated), length:`, done.length);
@@ -320,6 +321,16 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   const deadline = opts?.deadline || Date.now() + 90000;
   const remain = () => deadline - Date.now();
   if (remain() <= 0) { console.log('[AI] deadline already exhausted, skipping chain'); return null; }
+  // v6.1.29 hard wall: the per-step caps are min(cap, remain()), yet Dec 6
+  // 13:00 attempt 1 ran ~115s against a 55s deadline and the retry never
+  // opened — a step that ignores its own timeout must not stall the chain.
+  // One AbortController bounds every fetch in this chain; it fires at the
+  // deadline and each step's fetch aborts (body included). The timer is
+  // intentionally never cleared: it fires at most once and aborting a
+  // finished controller is a no-op.
+  const chainAbort = new AbortController();
+  setTimeout(() => chainAbort.abort(), Math.max(0, remain()));
+  const chainSignal = chainAbort.signal;
   const geminiResult = async (t) => {
     const result = { text: t, source: 'Gemini' };
     if (!raw) await setAICache(env, promptHash, result);
@@ -338,29 +349,33 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // STEP 1: Gemini 3.5 Flash-Lite direct — Google's own API, first.
   // v6.1.26: the flagship passes its validator (opts.validateDraft), so a
   // truncated draft is completed in place instead of ending the chain.
-  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: Math.min(15000, remain()), validateDraft: opts.validateDraft, deadline });
+  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: Math.min(15000, remain()), validateDraft: opts.validateDraft, deadline, signal: chainSignal });
   if (text) return await geminiResult(text);
 
   // STEP 2: Workers AI Qwen3.8 27B — same platform, cannot geo-block.
-  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, Math.min(15000, remain()), { validateDraft: opts.validateDraft, deadline }) : null;
+  // v6.1.29: 25s, not 15s — qwen3.8-27b timed out at 15s on the Dec 5 AND
+  // Dec 6 13:00 flagship prompts (a reasoning model on a long prompt); the
+  // pre-v6.1.24 cap was 25s. Attempt 1 is 60s, so Gemini 15 + WAI 25 +
+  // Nemotron 18 = 58 still fits and the retry keeps its 60s.
+  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, Math.min(25000, remain()), { validateDraft: opts.validateDraft, deadline }) : null;
   if (wai) return await accept(wai, 'Workers AI');
 
   // STEP 3: Groq Llama 3.3 70B — separate infra, ~280 tok/s.
-  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, Math.min(15000, remain()), { validateDraft: opts.validateDraft, deadline }) : null;
+  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, Math.min(15000, remain()), { validateDraft: opts.validateDraft, deadline, signal: chainSignal }) : null;
   if (groq) return await accept(groq, 'Groq');
 
   // STEP 4: OpenRouter Nemotron Ultra (reasoning tamed: low effort, 8192 cap).
-  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft);
+  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal);
   if (orNemotron) return orNemotron;
 
   // STEP 5: Gemini 3.6 Flash — skipped instantly while geo-blocked.
   if (!skip.has('Gemini') && remain() > 5000) {
-    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: Math.min(12000, remain()), thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline });
+    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: Math.min(12000, remain()), thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline, signal: chainSignal });
     if (text) return await geminiResult(text);
   }
 
   // STEP 6: OpenRouter final net — Gemma 4 31B, then the free auto-router.
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft);
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal);
   if (orFree) return orFree;
 
   console.log('[AI] All AI sources failed');
@@ -431,6 +446,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
       method: 'POST',
       headers: { 'Authorization': `Bearer ${env.GROQ_API_KEY}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({ model: GROQ_MODEL, messages: [{ role: 'user', content: prompt }], max_tokens: 8192, temperature: 0.3 }),
+      ...(opts.signal ? { signal: opts.signal } : {}),
     }, timeoutMs);
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
@@ -447,7 +463,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
         const done = await finishDraft('groq', text, opts.validateDraft, async () => {
           const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
           if (remain < 3000) return null;
-          return await tryGroq(env, buildCompletionPrompt(prompt, text), true, Math.min(12000, remain), {});
+          return await tryGroq(env, buildCompletionPrompt(prompt, text), true, Math.min(12000, remain), { ...(opts.signal ? { signal: opts.signal } : {}) });
         }, 'Groq');
         if (done) {
           console.log('[AI] Groq SUCCESS (raw, validated), length:', done.length);
@@ -467,7 +483,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
   }
 }
 
-async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft) {
+async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null) {
   console.log('[AI] Trying OpenRouter FREE models...');
   if (!env.OPENROUTER_API_KEY) {
     console.log('[AI] No OpenRouter key, giving up');
@@ -502,6 +518,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
           // thought ate the whole budget and content came back empty.
           ...(model.includes('nemotron') ? { reasoning: { effort: 'low', exclude: true } } : {})
         }),
+        ...(signal ? { signal } : {}),
       }, Math.min(model === 'openrouter/free' ? 10000 : 18000, remaining));
 
       if (!res.ok) {
@@ -532,7 +549,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
           const done = await finishDraft(`openrouter ${getShortModelName(model)}`, text, validateDraft, async () => {
             const remain = deadline - Date.now();
             if (remain < 3000) return null;
-            const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources);
+            const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources, undefined, signal);
             return r?.text || null;
           }, getShortModelName(model));
           if (done) {
@@ -813,7 +830,7 @@ Text: (in Persian) ...
 ===WATCH===
 One Persian line: the next event or level that matters, with its time if it is in the DATA.
 ===INVALIDATION===
-One Persian line: the single fact that would invalidate this read.`;
+One Persian line: the single fact that would invalidate this read — phrase it with a number or level FROM THE DATA BLOCK ABOVE (a price, a F&G value, a funding/OI figure, a 24h/7d level). Never invent a threshold: e.g. DO NOT write "Fear & Greed above 50" — 50 is not in the DATA block.`;
   }
   return `You are TradeAgent IV, a senior crypto market analyst writing the flagship analysis for a Telegram channel. This is the channel's ONLY analysis post — everything else is data. Make it count: sharp, clear, and honest.
 
@@ -852,13 +869,14 @@ Text: ...
 ===WATCH===
 One line: the next event or level that matters, with its time if it is in the DATA.
 ===INVALIDATION===
-One line: the single fact that would invalidate this read.
+One line: the single fact that would invalidate this read — phrase it with a number or level FROM THE DATA BLOCK ABOVE (a price, a F&G value, a funding/OI figure, a 24h/7d level). Never invent a threshold: e.g. DO NOT write "Fear & Greed above 50" — 50 is not in the DATA block, and a bare number with no anchor is wrong.
 ===PERSIAN===
-A summary written NATIVELY in Persian for Persian readers (never a word-by-word translation), with exactly these 4 labeled lines:
+A summary written NATIVELY in Persian for Persian readers (never a word-by-word translation), with exactly these 4 labeled lines — ALL FOUR ARE MANDATORY, the draft is REJECTED if any line is missing, so write all four every time:
 حکم: <one sentence — the market verdict>
 سطوح: <key support/resistance levels from the DATA, $ figures in Latin digits>
 سناریو: <the base case, and what activates the bull and bear cases>
 مراقبت: <the next thing to watch, with its time if it is in the DATA>
+Copy the four labels exactly as written (حکم: سطوح: سناریو: مراقبت:), each on its own line, in this order, with nothing before the first label and nothing after the last line.
 Compact: at most 40% of the total length.`;
 }
 
@@ -996,11 +1014,18 @@ function parseFlagship(text) {
   };
 }
 
+// v6.1.29: Persian text is judged by its content, not its keyboard —
+// Arabic Yeh (ي) / Alef Maksura (ى) / Kaf (ك) are the same letters as the
+// Persian ی / ک, and a model that emits the Arabic forms must not fail a
+// field check the reader would pass. Dec 6 13:00 Gemini failed on a
+// missing سناریو; the label may have been there in an Arabic spelling.
+const normFa = (t) => String(t || '').replace(/[يى]/g, 'ی').replace(/ك/g, 'ک');
+
 function validateFlagship(text, s, lang = 'en') {
   const errors = [];
   // Dec 2 21:00: the Persian summary printed «اتریش» (Austria) — a typo
   // no reader can parse as a market term. Reject the draft, don't ship it.
-  if (text.includes('اتریش')) errors.push("persian typo: 'اتریش' must never appear");
+  if (normFa(text).includes('اتریش')) errors.push("persian typo: 'اتریش' must never appear");
   const p = parseFlagship(text);
   const required = lang === 'fa' ? FLAGSHIP_SECTIONS.filter((x) => x !== 'PERSIAN') : FLAGSHIP_SECTIONS;
   for (const sec of required) if (!p._sections.includes(sec) && sec !== 'SCENARIOS') errors.push(`missing section ${sec}`);
@@ -1046,10 +1071,14 @@ function validateFlagship(text, s, lang = 'en') {
   }
   if (lang !== 'fa') {
     if (!/[؀-ۿ]/.test(p.persian)) errors.push('persian summary missing');
-    for (const f of ['حکم', 'سطوح', 'سناریو', 'مراقبت']) if (!p.persian.includes(f)) errors.push(`persian summary missing field ${f}`);
+    for (const f of ['حکم', 'سطوح', 'سناریو', 'مراقبت']) if (!normFa(p.persian).includes(f)) errors.push(`persian summary missing field ${f}`);
     if (p.persian.length > text.length * 0.4) errors.push('persian summary over 40%');
   }
   const g = validateGrounded(text, s);
-  if (!g.ok) errors.push(`ungrounded numbers: ${g.bad.slice(0, 5).join(', ')}`);
+  // v6.1.29: bracket the values — Dec 6 13:00 the notice read
+  // "ungrounded numbers: 50" and 50 looked like a COUNT of bad numbers,
+  // when it was the ONE bad VALUE (the F&G threshold 50). Brackets keep a
+  // value from ever being misread as a count again.
+  if (!g.ok) errors.push(`ungrounded numbers: [${g.bad.slice(0, 5).join(', ')}]`);
   return { ok: errors.length === 0, errors, parsed: p };
 }
