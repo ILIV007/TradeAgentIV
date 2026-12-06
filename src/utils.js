@@ -19,9 +19,28 @@ function esc(text) {
 function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  // v6.1.29: a chain-level abort (the AI attempt deadline) cancels the
+  // fetch too — Dec 6 13:00 attempt 1 ran ~115s against a 55s deadline, so
+  // the retry never opened. options.signal is that chain signal; aborting
+  // it aborts the in-flight fetch AND its body, so a hanging res.json()
+  // cannot stall the chain either.
+  const ext = options.signal;
+  const onExtAbort = () => controller.abort();
+  if (ext) {
+    if (ext.aborted) controller.abort();
+    else ext.addEventListener('abort', onExtAbort, { once: true });
+  }
+  // NOTE: the external listener is deliberately NOT removed in finally.
+  // The body read (res.json()/res.text()) happens AFTER the fetch
+  // resolves, and in a real fetch aborting the request signal destroys the
+  // body stream — so the listener must stay wired until the body is
+  // consumed, or a provider that sends headers then goes silent stalls the
+  // chain in res.json() with no timeout at all. It fires at most once
+  // (once:true) and the controller is garbage-collected with the chain,
+  // so leaving it attached is not a leak.
   return fetch(url, { ...options, signal: controller.signal })
     .catch(e => {
-      if (e.name === 'AbortError') throw new Error(`Timeout after ${timeoutMs}ms`);
+      if (e.name === 'AbortError') throw new Error(ext?.aborted ? 'Aborted (chain deadline)' : `Timeout after ${timeoutMs}ms`);
       throw e;
     })
     .finally(() => clearTimeout(timeoutId));
