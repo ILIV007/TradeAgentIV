@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.31] — 2026-12-11
+
+### Fixed — per-step caps now bound the body read, reserves actually hold
+
+The Dec 11 21:00 flagship landed (msg 13997, attempt 2 Gemini) with every Round 6 table fix live — OI $5.09B single-$, Realized vol 7d 104.2, Stablecoins 7d +0.26%, two news drivers (Fed/dollar macro + Goldman ETF) — but attempt 1 again listed only three failures: Gemini 503, Workers AI 16s timeout, Nemotron aborted at the wall. Steps 5-6 still never ran. Two holes in v6.1.30: (1) `fetchWithTimeout` clears its internal timer when headers arrive, so a stalled body ran to the chain wall; (2) the OpenRouter reserve was dropped on the last model of a call, which for the single-model Nemotron call meant no reserve at all. Now every step carries a per-step AbortSignal (chain wall + step cap) that stays wired through the body read, and the OpenRouter reserve is caps-after-this-model plus reserve-after-the-call. Regression test: Nemotron headers-then-stall is cut at its cap and Gemma still runs inside one attempt.
+
 ## [6.1.30] — 2026-12-11
 
 ### Fixed — Round 6: chain exhaustion, '$$' OI, DVOL/stablecoins '—', thin benchmarks

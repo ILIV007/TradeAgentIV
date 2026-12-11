@@ -2296,3 +2296,32 @@ test('v6.1.30 chain: Gemini 503 + Nemotron down still reaches Gemma in ONE attem
     assert.ok(failed.includes('Gemini') && failed.includes('Nemotron'), failed.join(','));
   } finally { globalThis.fetch = realFetch; }
 });
+
+test('v6.1.31 chain: a Nemotron body that stalls after headers is cut at its cap, Gemma still runs', async () => {
+  const { getAIAnalysis, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.includes('generativelanguage.googleapis.com')) return httpRes(503, { error: { code: 503, message: 'high demand' } });
+    if (u.includes('openrouter.ai')) {
+      const model = JSON.parse(options.body).model;
+      if (model.includes('nemotron')) {
+        // Headers arrive, body stalls until the request signal aborts —
+        // the Dec 11 21:00 attempt-1 shape.
+        const signal = options.signal;
+        return { ok: true, status: 200, text: async () => '',
+          json: async () => { await new Promise((_, rej) => signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })); } };
+      }
+      return httpRes(200, { choices: [{ message: { content: flagshipE2EDraft }, finish_reason: 'stop' }] });
+    }
+    throw new Error('unexpected ' + u);
+  };
+  try {
+    const env = { ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' };
+    const t0 = Date.now();
+    const r = await getAIAnalysis(env, 'prompt', { raw: true, deadline: Date.now() + 9000 });
+    assert.ok(r && r.source === 'Gemma', JSON.stringify(r && r.source));
+    assert.ok(Date.now() - t0 < 8000, 'chain did not burn the whole deadline on the stalled body');
+  } finally { globalThis.fetch = realFetch; }
+});

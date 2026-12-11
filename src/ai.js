@@ -365,6 +365,13 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // whole chain fits one attempt: 12+16+10+7+9+7 = 61 ≈ 60, and a fast
   // 503 hands its unused seconds to the later steps via remain().
   const stepCap = (cap, reserve) => Math.max(2000, Math.min(cap, remain() - reserve));
+  // v6.1.31: the cap must bound the BODY read too. fetchWithTimeout clears
+  // its internal timer when headers arrive, so a provider that sends
+  // headers then stalls the body ran to the chain wall (Dec 11 21:00
+  // attempt 1: Nemotron 'operation was aborted', steps 5-6 never ran,
+  // despite the v6.1.30 reserves). A per-step signal stays wired through
+  // res.json()/res.text() via fetchWithTimeout's external listener.
+  const stepSignal = (capMs) => AbortSignal.any([chainSignal, AbortSignal.timeout(capMs)]);
   const geminiResult = async (t) => {
     const result = { text: t, source: 'Gemini' };
     if (!raw) await setAICache(env, promptHash, result);
@@ -383,7 +390,8 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // STEP 1: Gemini 3.5 Flash-Lite direct — Google's own API, first.
   // v6.1.26: the flagship passes its validator (opts.validateDraft), so a
   // truncated draft is completed in place instead of ending the chain.
-  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: stepCap(12000, 49000), validateDraft: opts.validateDraft, deadline, signal: chainSignal });
+  const geminiCap = stepCap(12000, 49000);
+  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: geminiCap, validateDraft: opts.validateDraft, deadline, signal: stepSignal(geminiCap) });
   if (text) return await geminiResult(text);
 
   // STEP 2: Workers AI Qwen3.8 27B — same platform, cannot geo-block.
@@ -396,7 +404,8 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   if (wai) return await accept(wai, 'Workers AI');
 
   // STEP 3: Groq Llama 3.3 70B — separate infra, ~280 tok/s.
-  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, stepCap(10000, 33000), { validateDraft: opts.validateDraft, deadline, signal: chainSignal }) : null;
+  const groqCap = stepCap(10000, 33000);
+  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
   if (groq) return await accept(groq, 'Groq');
 
   // STEP 4: OpenRouter Nemotron Ultra (reasoning tamed: low effort, 8192 cap).
@@ -405,12 +414,13 @@ async function getAIAnalysis(env, prompt, opts = {}) {
 
   // STEP 5: Gemini 3.6 Flash — skipped instantly while geo-blocked.
   if (!skip.has('Gemini') && remain() > 4000) {
-    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: stepCap(7000, 16000), thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline, signal: chainSignal });
+    const fbCap = stepCap(7000, 16000);
+    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: fbCap, thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline, signal: stepSignal(fbCap) });
     if (text) return await geminiResult(text);
   }
 
   // STEP 6: OpenRouter final net — Gemma 4 31B, then the free auto-router.
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000, 7000], 7000);
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000, 7000], 0);
   if (orFree) return orFree;
 
   console.log('[AI] All AI sources failed');
@@ -518,7 +528,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
   }
 }
 
-async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveMs = 0) {
+async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveAfterMs = 0) {
   console.log('[AI] Trying OpenRouter FREE models...');
   if (!env.OPENROUTER_API_KEY) {
     console.log('[AI] No OpenRouter key, giving up');
@@ -535,6 +545,12 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
       noteAIFailure(`openrouter ${getShortModelName(model)}: skipped (produced the rejected draft)`);
       continue;
     }
+    // v6.1.31: reserve = caps of the models after this one PLUS the
+    // reserve for chain steps after this call. The v6.1.30 form dropped
+    // the reserve on the last model of the call — for the single-model
+    // Nemotron call that meant no reserve at all.
+    const capMs = Math.max(2000, Math.min(caps[mi] ?? 12000,
+      remaining - caps.slice(mi + 1).reduce((a, b) => a + b, 0) - reserveAfterMs));
     try {
       console.log(`[AI] Trying OpenRouter FREE: ${getShortModelName(model)}...`);
       const res = await fetchWithTimeout(OPENROUTER_URL, {
@@ -554,8 +570,8 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
           // thought ate the whole budget and content came back empty.
           ...(model.includes('nemotron') ? { reasoning: { effort: 'low', exclude: true } } : {})
         }),
-        ...(signal ? { signal } : {}),
-      }, Math.max(2000, Math.min(caps[mi] ?? 12000, remaining - (mi < models.length - 1 ? reserveMs : 0))));
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(capMs)]) : AbortSignal.timeout(capMs),
+      }, capMs);
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
