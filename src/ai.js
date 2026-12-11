@@ -62,6 +62,17 @@ async function closeCircuit(env, name) {
 // reset at the start of every getAIAnalysis call. Senders surface these in
 // the admin failure notify so a silent post explains itself.
 let lastAIFailureReasons = [];
+// v6.1.30: which providers failed this chain run (skip-key names), so the
+// flagship retry can rotate past deterministic failures (Workers AI 25s
+// timeout, Nemotron aborted at the wall) instead of re-running the exact
+// chain that just died — Dec 8/9/10. Gemini is reported too; the caller
+// decides (a 503 is transient — Dec 11 13:00 the Gemini retry saved it).
+let lastAIFailedSources = new Set();
+// Subset that timed out / was aborted at the wall — the deterministic
+// failures a retry must not re-run (an invalid draft may differ on retry).
+let lastAITimedOutSources = new Set();
+function getLastAIFailedSources() { return [...lastAIFailedSources]; }
+function getLastAITimedOutSources() { return [...lastAITimedOutSources]; }
 // v6.1.26: the last draft the chain validated and rejected in-flight, with
 // its errors — so the caller can still record and notify with the real
 // diagnosis when the chain returns nothing (otherwise the slot dies as
@@ -77,7 +88,20 @@ let geminiGeoBlockedUntil = 0;
 // whole test process — without this, a test that needs Gemini after the
 // geo-block test would be skipped for 30 minutes of process time.
 function __resetGeminiGeoBlock() { geminiGeoBlockedUntil = 0; }
-function noteAIFailure(line) { lastAIFailureReasons.push(line); }
+function noteAIFailure(line) {
+  lastAIFailureReasons.push(line);
+  const head = String(line).split(':')[0].toLowerCase();
+  let src = null;
+  if (head.startsWith('gemini')) src = 'Gemini';
+  else if (head.startsWith('workers-ai')) src = 'Workers AI';
+  else if (head.startsWith('groq')) src = 'Groq';
+  else if (head.includes('nemotron')) src = 'Nemotron';
+  else if (head.includes('gemma')) src = 'Gemma';
+  if (src) {
+    lastAIFailedSources.add(src);
+    if (/timeout|aborted/i.test(line)) lastAITimedOutSources.add(src);
+  }
+}
 function getLastAIFailureReasons() { return [...lastAIFailureReasons]; }
 const shortErr = (s) => String(s || '').replace(/\s+/g, ' ').slice(0, 80);
 
@@ -285,6 +309,8 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
 
 async function getAIAnalysis(env, prompt, opts = {}) {
   lastAIFailureReasons = [];
+  lastAIFailedSources = new Set();
+  lastAITimedOutSources = new Set();
   lastAIValidation = null;
   // Raw mode (v6 flagship/flash): no legacy format gate — the caller's own
   // validator judges the draft — and the legacy cache is neither read nor
@@ -331,6 +357,14 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   const chainAbort = new AbortController();
   setTimeout(() => chainAbort.abort(), Math.max(0, remain()));
   const chainSignal = chainAbort.signal;
+  // v6.1.30 root cause (Dec 8 + Dec 9 + Dec 10, again Dec 11 13:00
+  // attempt 1): caps 15+25+18 = 58s against a 60s attempt meant Gemini
+  // 3.6, Gemma and openrouter/free NEVER got a real chance — the admin
+  // notice listed exactly three failures because steps 5-6 never ran.
+  // Now every step's cap leaves a reserve for the steps after it, so the
+  // whole chain fits one attempt: 12+16+10+7+9+7 = 61 ≈ 60, and a fast
+  // 503 hands its unused seconds to the later steps via remain().
+  const stepCap = (cap, reserve) => Math.max(2000, Math.min(cap, remain() - reserve));
   const geminiResult = async (t) => {
     const result = { text: t, source: 'Gemini' };
     if (!raw) await setAICache(env, promptHash, result);
@@ -349,33 +383,34 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // STEP 1: Gemini 3.5 Flash-Lite direct — Google's own API, first.
   // v6.1.26: the flagship passes its validator (opts.validateDraft), so a
   // truncated draft is completed in place instead of ending the chain.
-  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: Math.min(15000, remain()), validateDraft: opts.validateDraft, deadline, signal: chainSignal });
+  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: stepCap(12000, 49000), validateDraft: opts.validateDraft, deadline, signal: chainSignal });
   if (text) return await geminiResult(text);
 
   // STEP 2: Workers AI Qwen3.8 27B — same platform, cannot geo-block.
-  // v6.1.29: 25s, not 15s — qwen3.8-27b timed out at 15s on the Dec 5 AND
-  // Dec 6 13:00 flagship prompts (a reasoning model on a long prompt); the
-  // pre-v6.1.24 cap was 25s. Attempt 1 is 60s, so Gemini 15 + WAI 25 +
-  // Nemotron 18 = 58 still fits and the retry keeps its 60s.
-  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, Math.min(25000, remain()), { validateDraft: opts.validateDraft, deadline }) : null;
+  // v6.1.30: 16s cap + 1200 max_tokens (was 25s/2048). It timed out at
+  // BOTH 15s and 25s on flagship prompts — a 27B reasoning model does not
+  // finish this prompt in any cap the 60s attempt can afford, so the cap
+  // now bounds the damage and the reserve keeps steps 4-6 alive. Shorter
+  // prompts (daily/flash) still get a real chance inside 16s.
+  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, stepCap(16000, 33000), { validateDraft: opts.validateDraft, deadline }) : null;
   if (wai) return await accept(wai, 'Workers AI');
 
   // STEP 3: Groq Llama 3.3 70B — separate infra, ~280 tok/s.
-  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, Math.min(15000, remain()), { validateDraft: opts.validateDraft, deadline, signal: chainSignal }) : null;
+  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, stepCap(10000, 33000), { validateDraft: opts.validateDraft, deadline, signal: chainSignal }) : null;
   if (groq) return await accept(groq, 'Groq');
 
   // STEP 4: OpenRouter Nemotron Ultra (reasoning tamed: low effort, 8192 cap).
-  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal);
+  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [10000], 23000);
   if (orNemotron) return orNemotron;
 
   // STEP 5: Gemini 3.6 Flash — skipped instantly while geo-blocked.
-  if (!skip.has('Gemini') && remain() > 5000) {
-    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: Math.min(12000, remain()), thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline, signal: chainSignal });
+  if (!skip.has('Gemini') && remain() > 4000) {
+    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: stepCap(7000, 16000), thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline, signal: chainSignal });
     if (text) return await geminiResult(text);
   }
 
   // STEP 6: OpenRouter final net — Gemma 4 31B, then the free auto-router.
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal);
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000, 7000], 7000);
   if (orFree) return orFree;
 
   console.log('[AI] All AI sources failed');
@@ -407,7 +442,7 @@ async function tryWorkersAI(env, prompt, raw, timeoutMs, opts = {}) {
   try {
     console.log('[AI] Trying Workers AI: Qwen3.8 27B...');
     const data = await Promise.race([
-      env.AI.run(WAI_MODEL, { messages: [{ role: 'user', content: `/no_think\n${prompt}` }], max_tokens: 2048, temperature: 0.3 }),
+      env.AI.run(WAI_MODEL, { messages: [{ role: 'user', content: `/no_think\n${prompt}` }], max_tokens: 1200, temperature: 0.3 }),
       new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs)),
     ]);
     const text = data?.response ?? data?.result?.response ?? null;
@@ -483,7 +518,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
   }
 }
 
-async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null) {
+async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveMs = 0) {
   console.log('[AI] Trying OpenRouter FREE models...');
   if (!env.OPENROUTER_API_KEY) {
     console.log('[AI] No OpenRouter key, giving up');
@@ -491,7 +526,8 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
     return null;
   }
 
-  for (const model of models) {
+  for (let mi = 0; mi < models.length; mi++) {
+    const model = models[mi];
     const remaining = deadline - Date.now();
     if (remaining < 3000) { console.log('[AI] Global AI deadline reached, stopping chain'); break; }
     if (skipSources.has(getShortModelName(model))) {
@@ -519,13 +555,13 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
           ...(model.includes('nemotron') ? { reasoning: { effort: 'low', exclude: true } } : {})
         }),
         ...(signal ? { signal } : {}),
-      }, Math.min(model === 'openrouter/free' ? 10000 : 18000, remaining));
+      }, Math.max(2000, Math.min(caps[mi] ?? 12000, remaining - (mi < models.length - 1 ? reserveMs : 0))));
 
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         console.log(`[AI] ${model} HTTP ${res.status}: ${errText.slice(0, 200)}`);
         noteAIFailure(`openrouter ${getShortModelName(model)}: HTTP ${res.status} ${shortErr(errText)}`.trim());
-        if (res.status === 429 && deadline - Date.now() > 6000) {
+        if (res.status === 429 && deadline - Date.now() > 12000) {
           console.log(`[AI] ${model} rate limited - waiting 3s before next model...`);
           await new Promise(r => setTimeout(r, 3000));
         }
@@ -728,7 +764,7 @@ ${y.fearGreed != null ? `Fear & Greed: ${y.fearGreed}/100` : ''}
 Write the analysis now.`;
 }
 
-export { getAIAnalysis, getLastAIFailureReasons, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
+export { getAIAnalysis, getLastAIFailureReasons, getLastAIFailedSources, getLastAITimedOutSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // v6 AI PRODUCTS — prompts + grounding/structure validation (§3)
@@ -739,7 +775,7 @@ export { getAIAnalysis, getLastAIFailureReasons, getLastAIValidation, testGemini
 // How many of the kept headlines the prompt shows (and the validator's
 // headline corpus covers). Dec 5 21:00 showed 4 and the day's stories were
 // crowded out by one cluster; 6 spans the day without bloating the prompt.
-const SHOWN_HEADLINES = 6;
+const SHOWN_HEADLINES = 8; // v6.1.30: 6 crowded out the day's benchmarks (Dec 7: FOMC/CPI/ETF-week/weekend-low/Fireblocks all missing)
 // Topic words of the headlines the prompt actually shows (via newsTopics).
 // A driver "covers the news" when it names one of these stems.
 function headlineTopics(s) {
@@ -772,9 +808,11 @@ function stateDigest(s) {
   lines.push(`Fear & Greed ${s.fearGreed.now} (yesterday ${s.fearGreed.yday})`);
   const d = s.derivatives || {};
   const f = (v) => (v != null ? p1(v) : '—');
-  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Open Interest ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${p1(d.oiDeltaPct)})` : ''} · DVOL ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
+  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Open Interest ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${p1(d.oiDeltaPct)})` : ''} · ${d.dvolKind === 'RV7d' ? 'Realized vol 7d' : 'DVOL'} ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
   if (s.onchain) lines.push(`On-chain: fast fee ${s.onchain.feeFast ?? '—'} sat/vB · hashrate ${s.onchain.hashrateEHs != null ? Number(s.onchain.hashrateEHs).toFixed(1) : '—'} EH/s`);
   if (s.defi) lines.push(`Liquidity: DeFi TVL ${fmt.cap(s.defi.tvl)}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${p1(s.defi.stableDelta7dPct)})` : ''));
+  const macroToday = (s.macro?.today || []).filter((e) => /high/i.test(e.impact || '')).slice(0, 3);
+  if (macroToday.length) lines.push('Macro today (high impact): ' + macroToday.map((e) => `${e.title} (${e.country}) forecast ${e.forecast || '—'} previous ${e.previous || '—'}${e.actual ? ` actual ${e.actual}` : ''}`).join(' | '));
   if (s.macro?.nextHighImpact) { const e = s.macro.nextHighImpact; lines.push(`Next high-impact macro: ${e.title} (${e.country}) at ${new Date(e.ts).toISOString()} · forecast ${e.forecast || '—'} · previous ${e.previous || '—'}`); }
   if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, SHOWN_HEADLINES).map((n) => `[${n.src}] ${n.title}`).join(' | '));
   return lines.join('\n');
@@ -810,7 +848,7 @@ Exactly 3 ranked drivers, one Persian line each, most important first, in this f
 1. <driver> — <one short evidence clause with its number>
 2. ...
 3. ...
-At least one of the three drivers MUST be a news event from the Headlines line (cite the headline's number when it has one); the other drivers come from the price data.
+At least TWO of the three drivers MUST be distinct news events from the Headlines line (cite each headline's number when it has one) — cover the day's benchmarks: if the DATA shows a macro event (FOMC/CPI/jobs), an ETF flow figure, or a named story (a company, a fund, a hack), one driver MUST cover it; the remaining driver comes from the price/derivatives data (cite the 7d range low/high when price trades near it).
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
@@ -849,7 +887,7 @@ Exactly 3 ranked drivers, one line each, most important first, in this form:
 1. <driver> — <one short evidence clause with its number>
 2. ...
 3. ...
-At least one of the three drivers MUST be a news event from the Headlines line (cite the headline's number when it has one); the other drivers come from the price data.
+At least TWO of the three drivers MUST be distinct news events from the Headlines line (cite each headline's number when it has one) — cover the day's benchmarks: if the DATA shows a macro event (FOMC/CPI/jobs), an ETF flow figure, or a named story (a company, a fund, a hack), one driver MUST cover it; the remaining driver comes from the price/derivatives data (cite the 7d range low/high when price trades near it).
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
@@ -1051,12 +1089,17 @@ function validateFlagship(text, s, lang = 'en') {
   if (lang !== 'fa') {
     const topics = headlineTopics(s);
     if (topics.length) {
-      const driversText = p.drivers.join(' ').toLowerCase();
       // Short stems need a trailing boundary too ('war' must not match
       // "warning", 'sec' must not match "sector"); longer stems match by
       // prefix ('metapl' can't false-match, and 'fed' must catch "Federal").
       const stemRe = (w) => (w === 'war' || w === 'sec' ? new RegExp(`\\b${w}\\b`) : new RegExp(`\\b${w.slice(0, 6)}`));
-      if (!topics.some((t) => stemRe(t).test(driversText))) errors.push(`at least one driver must name a headline event from the DATA (headlines: ${topics.join(', ')})`);
+      // v6.1.30: one news driver still let the day's benchmarks slip
+      // (Dec 7 covered 3 stories, missed FOMC/CPI/ETF-week/weekend-low).
+      // When the shown headlines carry >=4 topic words, TWO distinct
+      // drivers must name headline events. Stricter, never looser.
+      const required = topics.length >= 4 ? 2 : 1;
+      const newsDrivers = p.drivers.filter((d) => topics.some((t) => stemRe(t).test(d.toLowerCase()))).length;
+      if (newsDrivers < required) errors.push(`at least ${required === 2 ? 'two drivers' : 'one driver'} must name ${required === 2 ? 'headline events' : 'a headline event'} from the DATA (headlines: ${topics.join(', ')})`);
     }
   }
   // v6.1.28 (Dec 5 21:00): BASE level was the current price ($44,328), so

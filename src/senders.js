@@ -2,7 +2,7 @@
 import { COINS, ALERT_PRESETS } from './config.js';
 import { fmt, esc } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
-import { getAIAnalysis, getLastAIFailureReasons, getLastAIValidation, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
+import { getAIAnalysis, getLastAIFailureReasons, getLastAITimedOutSources, getLastAIValidation, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
 import { sendMessage, sendRich, sendPoll, sendChannelSticker } from './telegram.js';
 import { dedupSend, DEDUP_SKIPPED, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
@@ -405,8 +405,10 @@ export function buildFlagshipFailureDetail({ source, text, preview, errors, atte
     ...(text ? [`rejected draft: ${text.length} chars`, ...(preview ? [`preview: “${preview}”`] : [])] : ['AI returned no result']),
     ...errors.slice(0, 3),
     ...(attempt === 1 ? ['retry skipped: shared 120s budget exhausted'] : []),
-    ...firstReasons.slice(0, 2),
-    ...(attempt === 2 ? reasons.slice(0, 2) : []),
+    // v6.1.30: 4+4, not 2+2 — the Dec 8/9 notices hid whether steps 5-6
+    // ever ran; the full failure list is the diagnosis.
+    ...firstReasons.slice(0, 4),
+    ...(attempt === 2 ? reasons.slice(0, 4) : []),
   ];
 }
 
@@ -466,6 +468,7 @@ async function sendChannelFlagship(env, shared = null) {
     const firstSource = result?.source || getLastAIValidation()?.source || null;
     const firstErrors = v?.errors || [];
     const firstReasons = getLastAIFailureReasons();
+    const firstTimedOut = getLastAITimedOutSources();
     if (!v?.ok) {
       const errs = v ? v.errors.join('; ') : 'AI unavailable';
       console.error('[FLAGSHIP] draft rejected:', errs);
@@ -482,7 +485,12 @@ async function sendChannelFlagship(env, shared = null) {
           const retryPrompt = firstErrors.length
             ? `${prompt}\n\nIMPORTANT: a previous draft was rejected (${errs}). Rewrite completely, fixing every issue.`
             : prompt;
-          result = await getAIAnalysis(env, retryPrompt, { raw: true, skipSources: firstSource ? [firstSource] : [], deadline: flagshipDeadline, validateDraft });
+          // v6.1.30: rotate past attempt 1's deterministic failures too
+          // (Workers AI timeout, Nemotron aborted) — re-running them ate
+          // the retry on Dec 8/9/10. Gemini stays: its 503 is transient
+          // and the Dec 11 13:00 retry save came from Gemini itself.
+          const skipRetry = [...new Set([firstSource, ...firstTimedOut.filter((x) => x !== 'Gemini')].filter(Boolean))];
+          result = await getAIAnalysis(env, retryPrompt, { raw: true, skipSources: skipRetry, deadline: flagshipDeadline, validateDraft });
         } catch (e) {
           // A throwing retry used to die silently with no record and no
           // notice; fall through to the failure branch below, which records
@@ -509,7 +517,7 @@ async function sendChannelFlagship(env, shared = null) {
       // whether the model stopped early (truncated) or skipped the sections.
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text || null, reasons: attempt === 2 ? [...firstReasons, ...reasons] : firstReasons, attempt }, 7 * 86400);
       await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, attempt, errors }, 7 * 86400);
-      const block = detail.slice(0, 8).map((l) => `• ${esc(l)}`).join('\n');
+      const block = detail.slice(0, 12).map((l) => `• ${esc(l)}`).join('\n');
       await notifyAdmin(env, '⚠️ <b>Flagship analysis failed validation</b> — no post was sent to the channel.' + (block ? `\n${block}` : ''));
       return;
     }

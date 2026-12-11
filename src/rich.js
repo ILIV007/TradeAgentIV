@@ -134,8 +134,8 @@ function buildRichFlagship(s, p, lang = 'en') {
     [t.numBtcCh, `${pct(btc.price_change_percentage_24h)} / ${pct(btc.price_change_percentage_7d_in_currency)}`],
     ...(lv ? [[t.numRange24, `$${fmt.price(lv.l24)} – $${fmt.price(lv.h24)}`], [t.numRange7, `$${fmt.price(lv.l7)} – $${fmt.price(lv.h7)}`]] : []),
     [t.numFunding, d.fundingBtc != null ? `${Number(d.fundingBtc).toFixed(3)}%` : '—'],
-    [t.numOi, d.oiUsd != null ? `$${fmt.vol(d.oiUsd)}` : '—'],
-    [t.numDvol, d.dvol != null ? Number(d.dvol).toFixed(1) : '—'],
+    [t.numOi, d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'], // fmt.vol already carries the $ (v6.1.30: was '$$5.39B')
+    [d.dvolKind === 'RV7d' ? t.numRv : t.numDvol, d.dvol != null ? Number(d.dvol).toFixed(1) : '—'],
     [t.numFng, `${s.fearGreed.now ?? '—'}${s.fearGreed.yday != null ? ` (${t.was} ${s.fearGreed.yday})` : ''}`],
     [t.numDom, `${Number(s.global.btcDominance || 0).toFixed(1)}%`],
     [t.numStables, s.defi?.stableDelta7dPct != null ? `${s.defi.stableDelta7dPct >= 0 ? '+' : ''}${s.defi.stableDelta7dPct.toFixed(2)}%` : '—'],
