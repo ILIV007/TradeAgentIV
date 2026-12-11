@@ -425,12 +425,17 @@ test('v6.1.29 flagship: the real Dec 6 13:00 draft fails on exactly one number �
   // it can never be misread as a count of fifty again. Nothing else failed:
   // the draft met every Round 4 criterion (news-led overview, news driver,
   // range-bound levels, 1-decimal numbers, full Persian summary).
-  assert.deepEqual(v.errors, ['ungrounded numbers: [50]']);
+  // v6.1.30: the two-news-driver rule also fires on this draft (one news
+  // driver of three) — the invalidation 50 is still the only bad number.
+  assert.equal(v.errors.length, 2, v.errors.join('; '));
+  assert.ok(v.errors.some((e) => e === 'ungrounded numbers: [50]'), v.errors.join('; '));
   // The same draft with a DATA-grounded invalidation (the 7d high from the
   // DATA block) passes outright — the invalidation, not the draft, was bad.
   const fixed = dec6_1300Draft.replace(
     'Fear & Greed index rises above 50, exiting extreme fear',
-    'BTC reclaims $61,243 (the 7d high), breaking the capitulation range');
+    'BTC reclaims $61,243 (the 7d high), breaking the capitulation range')
+    .replace('2. BTC weekly collapse — 7d change -25.9%',
+      '2. Binance post-quantum upgrade — exchange security move lands amid the BTC weekly collapse of -25.9%');
   const fv = validateFlagship(fixed, s);
   assert.ok(fv.ok, fv.errors.join('; '));
 });
@@ -1869,7 +1874,7 @@ test('v6.1.25 subrequests: a flagship tick with Deribit + macro dead stays far u
   } finally { globalThis.fetch = realFetch; }
 });
 
-test('v6.1.24 deribit: a failing volatility call no longer kills the OI', async () => {
+test('v6.1.30 deribit: dead DVOL falls back to realized vol, OI from CoinGecko', async () => {
   const { buildMarketState } = await import('../src/state.js');
   const coins = senderCoins();
   const realFetch = globalThis.fetch;
@@ -1881,8 +1886,11 @@ test('v6.1.24 deribit: a failing volatility call no longer kills the OI', async 
   };
   try {
     const s = await buildMarketState({ COINGECKO_API_KEY: 'x', ALERTS_KV: kvStub() }, null);
-    assert.equal(s.derivatives.oiUsd, 919989780, 'ticker OI survives the dvol failure');
-    assert.equal(s.derivatives.dvol, null, 'DVOL is honestly null, not a crash');
+    // v6.1.30: no Deribit ticker call at all — OI is the CoinGecko row,
+    // and DVOL falls back to 7d realized vol from the sparkline (RV7d).
+    assert.equal(s.derivatives.oiUsd, 6304106634.15, 'OI from CoinGecko /derivatives');
+    assert.equal(typeof s.derivatives.dvol, 'number', 'volatility column filled, not a crash');
+    assert.equal(s.derivatives.dvolKind, 'RV7d', 'labelled realized vol, never fake DVOL');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -2140,10 +2148,16 @@ test('v6.1.28 flagship: a draft covering none of the shown headlines is rejected
   ];
   const v = validateFlagship(flagshipDraft, s);
   assert.equal(v.ok, false);
-  assert.ok(v.errors.some((e) => e.includes('at least one driver must name a headline event')), v.errors.join('; '));
-  const withNews = flagshipDraft.replace(
+  // v6.1.30: >=4 topic words shown → TWO drivers must name headline events.
+  assert.ok(v.errors.some((e) => e.includes('at least two drivers must name headline events')), v.errors.join('; '));
+  const oneNews = flagshipDraft.replace(
     '2. Calm leverage — funding is 0.01% and DVOL is 38.5, with Deribit open interest at $650M (up 1.2%)',
     '2. Post-quantum rush — Binance announces a post-quantum upgrade while Fear & Greed sits at 60',
+  );
+  assert.equal(validateFlagship(oneNews, s).ok, false, 'one news driver is no longer enough');
+  const withNews = oneNews.replace(
+    '1. Stablecoin outflows — supply is $298.7B, down 1.39% in 7 days, so sideline money is shrinking',
+    '1. Ripple quantum deadline — XRP quantum-safe push lands while supply is $298.7B, down 1.39% in 7 days',
   );
   const v2 = validateFlagship(withNews, s);
   assert.ok(v2.ok, v2.errors.join('; '));
@@ -2165,12 +2179,12 @@ test('v6.1.28 flagship prompt: the news-driver requirement and the range-bound L
   const { buildFlagshipPrompt } = await import('../src/ai.js');
   const s = v6State();
   const en = buildFlagshipPrompt(s);
-  assert.ok(en.includes('At least one of the three drivers MUST be a news event from the Headlines line'), 'drivers must cite news');
+  assert.ok(en.includes('At least TWO of the three drivers MUST be distinct news events from the Headlines line'), 'drivers must cite news');
   assert.ok(en.includes("Lead with the day's most important news event from the Headlines line"), 'overview leads with news');
   assert.ok(en.includes('one of the 24h/7d range bounds, never the current price'), 'Level is a range bound');
   assert.ok(en.includes('Cite every number EXACTLY as printed in the DATA'), 'no added precision');
   const fa = buildFlagshipPrompt(s, 'fa');
-  assert.ok(fa.includes('At least one of the three drivers MUST be a news event from the Headlines line'), 'FA drivers must cite news');
+  assert.ok(fa.includes('At least TWO of the three drivers MUST be distinct news events from the Headlines line'), 'FA drivers must cite news');
   assert.ok(fa.includes('one of the 24h/7d range bounds, never the current price'), 'FA Level is a range bound');
 });
 
@@ -2221,4 +2235,64 @@ test('v6.1.28 news topics: the keyword that kept a headline, and every word it m
   assert.equal(newsTopic('Kraken parent Payward clears key hurdle to become U.S. crypto trust bank'), null, "'war' inside Payward is not a topic");
   assert.deepEqual(newsTopics('US economy loses 6,000 jobs in November ahead of Fed rate decision'), ['fed', 'rate', 'job']);
   assert.deepEqual(newsTopics('Binance announces post-quantum upgrade for blockchain security'), ['binance', 'quantum']);
+});
+
+// ── v6.1.30 Round 6: OI '$$', DVOL/stablecoins '—', thin benchmarks,
+// chain exhaustion (Dec 8/9/10 + Dec 11 13:00 attempt 1).
+test('v6.1.30 rich flagship: OI carries one $, RV labelled, stablecoins numeric', async () => {
+  const { buildRichFlagship } = await import('../src/rich.js');
+  const { parseFlagship } = await import('../src/ai.js');
+  const s = v6State();
+  s.derivatives.oiUsd = 5.39e9;
+  s.derivatives.dvol = 68.4; s.derivatives.dvolKind = 'RV7d';
+  const h = buildRichFlagship(s, parseFlagship(flagshipDraft));
+  assert.ok(h.includes('$5.39B') && !h.includes('$$'), 'single $ on OI');
+  assert.ok(h.includes('Realized vol 7d') && h.includes('68.4'), 'RV filled and labelled');
+  assert.ok(h.includes('-1.39%'), 'stablecoins 7d numeric');
+});
+
+test('v6.1.30 state: stablecoin 7d from USDT+USDC market_caps, realizedVol math', async () => {
+  const { buildMarketState, realizedVol } = await import('../src/state.js');
+  assert.equal(realizedVol(Array(10).fill(100)), null, 'too few points');
+  const flat = realizedVol(Array.from({ length: 168 }, () => 100));
+  assert.ok(Math.abs(flat) < 1e-9, 'flat series → 0 vol');
+  const coins = senderCoins();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('/coins/tether/market_chart')) return httpRes(200, { prices: [[0, 1], [1, 1]], market_caps: [[0, 170e9], [1, 172e9]] });
+    if (u.includes('/coins/usd-coin/market_chart')) return httpRes(200, { prices: [[0, 1], [1, 1]], market_caps: [[0, 70e9], [1, 69e9]] });
+    return httpRes(200, stateDataRoute(u, coins));
+  };
+  try {
+    const s = await buildMarketState({ COINGECKO_API_KEY: 'test' });
+    assert.equal(s.defi.stableSupply, 241e9);
+    assert.ok(Math.abs(s.defi.stableDelta7dPct - (241 / 240 - 1) * 100) < 1e-9, `delta ${s.defi.stableDelta7dPct}`);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.30 chain: Gemini 503 + Nemotron down still reaches Gemma in ONE attempt', async () => {
+  const { getAIAnalysis, getLastAIFailedSources, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock();
+  const calls = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    const u = String(url);
+    if (u.includes('generativelanguage.googleapis.com')) { calls.push('gemini'); return httpRes(503, { error: { code: 503, message: 'high demand' } }); }
+    if (u.includes('openrouter.ai')) {
+      const model = JSON.parse(options.body).model;
+      calls.push(model);
+      if (model.includes('nemotron')) return httpRes(503, { error: { message: 'down' } });
+      return httpRes(200, { choices: [{ message: { content: flagshipE2EDraft }, finish_reason: 'stop' }] });
+    }
+    throw new Error('unexpected ' + u);
+  };
+  try {
+    const env = { ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' };
+    const r = await getAIAnalysis(env, 'prompt', { raw: true, deadline: Date.now() + 60000 });
+    assert.ok(r && r.source === 'Gemma', JSON.stringify(r && r.source));
+    assert.deepEqual(calls.filter((c) => c !== 'gemini').length, 2, 'Nemotron then Gemma both tried');
+    const failed = getLastAIFailedSources();
+    assert.ok(failed.includes('Gemini') && failed.includes('Nemotron'), failed.join(','));
+  } finally { globalThis.fetch = realFetch; }
 });

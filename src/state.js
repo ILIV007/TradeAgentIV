@@ -12,17 +12,32 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 // ── New sources (all free, no key — live-verified 2026-11-02) ──────────
 
 async function getDeribit() {
-  // Ticker and volatility fetched separately: one Promise.all meant a
-  // failing volatility call killed the OI too (oiUsd null on every tick).
-  // The volatility rows are [ts, open, high, low, close] — close is [4].
+  // v6.1.30: DVOL only, ONE attempt. The ticker call is gone (OI comes from
+  // the CoinGecko /derivatives row in the same build), and api()'s default
+  // 3 retries burned up to 6 subrequests per tick on a host that is dead
+  // from the Worker (dvol null on every sampled Dec tick). The volatility
+  // rows are [ts, open, high, low, close] — close is [4].
   const now = Date.now();
-  const ticker = await safe('deribit ticker', () => api('https://www.deribit.com/api/v2/public/ticker?instrument_name=BTC-PERPETUAL'));
-  const dvol = await safe('deribit dvol', () => api(`https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${now - 86400000}&end_timestamp=${now}&resolution=3600`));
+  const dvol = await safe('deribit dvol', () => api(`https://www.deribit.com/api/v2/public/get_volatility_index_data?currency=BTC&start_timestamp=${now - 86400000}&end_timestamp=${now}&resolution=3600`, {}, 1));
   const rows = dvol?.result?.data || [];
-  return {
-    oiUsd: ticker?.result?.open_interest ?? null,
-    dvol: rows.length ? rows[rows.length - 1][4] : null,
-  };
+  return { dvol: rows.length ? rows[rows.length - 1][4] : null };
+}
+
+// Realized-volatility fallback for DVOL (v6.1.30): annualized stdev of the
+// hourly log returns in the 7d BTC sparkline already fetched for the chart
+// — zero extra subrequests, and it fills the column honestly (labelled
+// RV7d, never DVOL) while Deribit is unreachable from the Worker.
+function realizedVol(points) {
+  if (!Array.isArray(points) || points.length < 24) return null;
+  const rets = [];
+  for (let i = 1; i < points.length; i++) {
+    if (points[i] > 0 && points[i - 1] > 0) rets.push(Math.log(points[i] / points[i - 1]));
+  }
+  if (rets.length < 23) return null;
+  const mean = rets.reduce((a, b) => a + b, 0) / rets.length;
+  const sd = Math.sqrt(rets.reduce((a, b) => a + (b - mean) ** 2, 0) / (rets.length - 1));
+  // Sparkline spacing is hourly (market_chart days=7): sqrt(24*365) annualizes.
+  return sd * Math.sqrt(24 * 365) * 100;
 }
 
 async function getMempool() {
@@ -37,14 +52,28 @@ async function getMempool() {
   };
 }
 
-async function getDefi() {
-  // v6.1.11 CPU diet: the stablecoins payload (~435KB) cost ~4-5ms of parse
-  // per tick for two lightly-weighted regime inputs. TVL only now; the
-  // stablecoin fields stay null and every consumer already null-guards
-  // (computeRegime, the AI prompt line, the rich table, numericCorpus).
-  const chains = await api('https://api.llama.fi/v2/chains');
+async function getDefi(env) {
+  // v6.1.11 CPU diet dropped the DefiLlama stablecoins payload (~435KB
+  // parse) and the flagship table printed '—' for Stablecoins 7d ever
+  // since. v6.1.30 refills it cheaply: USDT+USDC are ~96% of stablecoin
+  // supply, and CoinGecko market_chart (days=7, ~17KB each, one attempt)
+  // carries market_caps — for a $1-pegged coin that IS the supply series.
+  const key = env?.COINGECKO_API_KEY;
+  const chart = (id) => safe(`stable ${id}`, () => api(`${COINGECKO_BASE}/coins/${id}/market_chart?vs_currency=usd&days=7`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1));
+  const [chains, usdt, usdc] = await Promise.all([
+    api('https://api.llama.fi/v2/chains'), chart('tether'), chart('usd-coin'),
+  ]);
   const tvl = Array.isArray(chains) ? chains.reduce((a, c) => a + (c.tvl || 0), 0) : null;
-  return { tvl, stableSupply: null, stableDelta7dPct: null };
+  let nowCap = 0, prevCap = 0;
+  for (const c of [usdt, usdc]) {
+    const caps = c?.market_caps || [];
+    if (caps.length >= 2) { nowCap += caps[caps.length - 1][1]; prevCap += caps[0][1]; }
+  }
+  return {
+    tvl,
+    stableSupply: nowCap || null,
+    stableDelta7dPct: nowCap && prevCap ? ((nowCap - prevCap) / prevCap) * 100 : null,
+  };
 }
 
 async function getMacro() {
@@ -83,7 +112,7 @@ const NEWS_HOT = /hack|exploit|cpi|fomc|federal reserve|rate (cut|hike)|inflatio
 // Media margin call and the leveraged-trader liquidation stories (no
 // keyword) — and 'war' as a bare substring kept a Kraken story only because
 // "Payward" contains it, so the short generic words carry boundaries.
-const NEWS_TOPIC_WORDS = ['fed\\w*', 'fomc', '\\bcpi\\b', 'inflation', '\\betfs?\\b', 'sec\\b', 'hack', 'exploit', 'tariff', 'liquidat', 'treasury', '\\boil\\b', '\\bwar\\b', '\\brates?\\b', 'tether', 'usdt', 'buffett', 'berkshire', 'strategy', 'saylor', 'uniswap', '\\buni\\b', 'nvidia', 'huang', 'bitwise', 'fireblocks', 'ripple', 'xrp', 'metaplanet', 'coinbase', 'binance', 'quantum', 'openai', 'anthropic', '\\bmargins?\\b', 'leverag', 'outflow', 'inflow', 'payroll', 'job\\w*'];
+const NEWS_TOPIC_WORDS = ['fed\\w*', 'fomc', '\\bcpi\\b', 'inflation', '\\betfs?\\b', 'sec\\b', 'hack', 'exploit', 'tariff', 'liquidat', 'treasury', '\\boil\\b', '\\bwar\\b', '\\brates?\\b', 'tether', 'usdt', 'buffett', 'berkshire', 'strategy', 'saylor', 'uniswap', '\\buni\\b', 'nvidia', 'huang', 'bitwise', 'fireblocks', 'ripple', 'xrp', 'metaplanet', 'coinbase', 'binance', 'blackrock', 'goldman', 'fidelity', 'grayscale', 'streak', 'quantum', 'openai', 'anthropic', '\\bmargins?\\b', 'leverag', 'outflow', 'inflow', 'payroll', 'job\\w*'];
 const NEWS_KEEP = new RegExp(`(${NEWS_TOPIC_WORDS.join('|')})`, 'i');
 // Per-word matchers, precompiled: the filter's single regex can't say WHICH
 // words a headline matched, and the validator needs all of them.
@@ -197,17 +226,18 @@ async function buildMarketState(env, prev = null) {
     safe('futures SOL', () => getBinanceFutures('SOLUSDT', env)),
     safe('deribit', getDeribit),
     safe('mempool', getMempool),
-    safe('defillama', getDefi),
+    safe('defillama', () => getDefi(env)),
     safe('macro', getMacro),
     safe('news', getNews),
     safe('btc spark', () => getBtcSpark(env)),
   ]);
 
   const g = globalData?.data || {};
-  // Deribit is dead from the Worker (oiUsd null on the Dec 5 21:00 tick and
-  // the ticks after), while the CoinGecko /derivatives row fetched in this
-  // same build carries Binance-perp OI — use it instead of printing '—'.
-  const oiUsd = deribit?.oiUsd ?? futBtc?.openInterest ?? null;
+  // Deribit is dead from the Worker (dvol null on every sampled Dec tick);
+  // OI comes from the CoinGecko /derivatives row fetched in this same
+  // build, and DVOL falls back to 7d realized vol from the sparkline.
+  const oiUsd = futBtc?.openInterest ?? null;
+  const rv = deribit?.dvol == null ? realizedVol(btcSpark) : null;
   const prevOi = prev?.derivatives?.oiUsd ?? null;
   const s = {
     ts: Date.now(),
@@ -229,7 +259,8 @@ async function buildMarketState(env, prev = null) {
       fundingSol: futSol?.fundingRate ?? null,
       oiUsd,
       oiDeltaPct: oiUsd && prevOi ? ((oiUsd - prevOi) / prevOi) * 100 : null,
-      dvol: deribit?.dvol ?? null,
+      dvol: deribit?.dvol ?? rv,
+      dvolKind: deribit?.dvol != null ? 'DVOL' : (rv != null ? 'RV7d' : null),
     },
     onchain,
     defi,
@@ -249,4 +280,4 @@ function sparkLevels(points) {
   return { h24: mm(last24).high, l24: mm(last24).low, h7: mm(points).high, l7: mm(points).low };
 }
 
-export { buildMarketState, computeRegime, sparkLevels, getMacro as getMacroEvents, newsTopic, newsTopics };
+export { buildMarketState, computeRegime, sparkLevels, realizedVol, getMacro as getMacroEvents, newsTopic, newsTopics };

@@ -3,6 +3,22 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.30] — 2026-12-11
+
+### Fixed — Round 6: chain exhaustion, '$$' OI, DVOL/stablecoins '—', thin benchmarks
+
+Root-cause checkup first (KV `flagship:lastRejected`/`scen:records`, live state history): Dec 8 and Dec 9 21:00 posts DID land (21:02/21:01 scenario records); Dec 10 both flagship slots are missing, and Dec 11 13:00 attempt 1 repeated the exact three failures (Gemini 3.5-flash-lite 503 "high demand", Workers AI 25s timeout, Nemotron aborted at the wall) before attempt 2's Gemini retry saved it.
+
+- **Chain budget arithmetic starved steps 5–6.** Caps 15+25+18 = 58s against a 60s attempt meant Gemini 3.6, Gemma and openrouter/free never ran — the notice listed three failures because only three steps executed. Every step now leaves a reserve for the steps after it (12+16+10+7+9+7 ≈ 60; a fast 503 hands its seconds down via `remain()`). Workers AI cap 25s→16s and `max_tokens` 2048→1200: qwen3.8-27b timed out at both 15s and 25s on flagship prompts, so the cap bounds the damage instead of eating the attempt. The flagship retry now rotates past attempt 1's deterministic failures (Workers AI timeout, Nemotron abort) instead of re-running them; Gemini stays retryable (its 503 is transient — the Dec 11 save). Failure notices show 4+4 reasons, not 2+2. Chain order unchanged.
+- **OI '$$5.39B'.** `rich.js` prefixed `$` to `fmt.vol()`, which already carries it. One `$` now.
+- **DVOL '—'.** Deribit is dead from the Worker (null on every sampled Dec tick) and its two calls burned up to 6 subrequests/tick on retries. Now: one DVOL attempt, no ticker call (OI already comes from CoinGecko `/derivatives`), and a 7d realized-vol fallback computed from the BTC sparkline already fetched — labelled "Realized vol 7d", never fake DVOL.
+- **Stablecoins 7d '—'.** The v6.1.11 CPU diet dropped the 435KB DefiLlama payload. Refilled cheaply: USDT+USDC (~96% of supply) `market_chart` market_caps from CoinGecko (~17KB each, one attempt) — for a $1 peg, market cap is the supply series.
+- **Thin benchmark coverage.** Prompt now requires TWO distinct news drivers covering the day's benchmarks (macro event, ETF figure, named story) plus the 7d range bound in the price driver; validator enforces two news drivers when ≥4 topic words are shown (stricter, not looser); digest shows 8 headlines (was 6) and today's high-impact macro events; news keywords gain blackrock/goldman/fidelity/grayscale/streak. Macro calendar itself is still dead from the Worker (faireconomy null on sampled ticks) — headlines carry FOMC/CPI until a reachable calendar exists.
+
+### Tests
+
+- Rich flagship: single-$ OI, RV label/value, numeric stablecoins. State: stablecoin delta from USDT+USDC market_caps; realized-vol math; dead Deribit → RV7d + CoinGecko OI. Chain: Gemini 503 + Nemotron down still reaches Gemma in one attempt, failed sources tracked. Validator: one news driver no longer passes when ≥4 topics shown; Dec 6 draft now fails on the news rule plus the invalidation 50.
+
 ## [6.1.29] — 2026-12-06
 
 ### Fixed — Dec 6 13:00 flagship failed validation, no post at all (Round 5)
