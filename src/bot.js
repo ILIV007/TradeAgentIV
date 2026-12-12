@@ -1,8 +1,9 @@
 // TradeAgent IV — private-chat handlers and webhook processing.
-import { COINS, TIER_1, TIER_2, TIER_3, AI_MODES, SCENARIOS, FOOTER, ALERT_PRESETS } from './config.js';
+import { VERSION, COINS, TIER_1, TIER_2, TIER_3, AI_MODES, SCENARIOS, FOOTER, ALERT_PRESETS } from './config.js';
 import { esc, fmt, isAdmin } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getCoinsCG, getCoinsBinance, getBinanceFutures, getTopGainersLosers } from './data.js';
-import { testGeminiConnection, getAIAnalysis, buildFlagshipPrompt, validateFlagship } from './ai.js';
+import { testGeminiConnection, getAIAnalysis, buildFlagshipPrompt, validateFlagship, getLastAIRunDiagnostics, aiDiagnosticsDetails } from './ai.js';
+import { makeRunContext, formatAdminReport } from './reports.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildFlagshipClassic } from './posts.js';
 import { buildRichFlagship } from './rich.js';
 import { footerClassic } from './i18n.js';
@@ -69,7 +70,8 @@ async function handleFng(chatId, env) {
   await sendMessage(env, chatId, await buildFng(fear, await getLang(env)));
 }
 
-async function handlePVFlagship(chatId, env) {
+async function handlePVFlagship(chatId, userId, env) {
+  const run = makeRunContext('private flagship analysis');
   await sendMessage(env, chatId, '⏳ ...');
   try {
     const lang = await getLang(env);
@@ -77,10 +79,15 @@ async function handlePVFlagship(chatId, env) {
     const result = await getAIAnalysis(env, buildFlagshipPrompt(s, lang), { raw: true });
     const text = result?.text ?? null;
     const v = text ? validateFlagship(text, s, lang) : null;
-    if (!v?.ok) { await sendMessage(env, chatId, '⚠️ AI analysis unavailable right now.'); return; }
+    if (!v?.ok) {
+      await sendMessage(env, chatId, isAdmin(userId, env)
+        ? formatAdminReport({ title: 'Private flagship analysis failed', run, outcome: 'no private analysis post', details: [...(v?.errors || []).map((e) => `validation error: ${e}`), ...(text ? [`rejected draft source: ${result?.source || 'unknown'}; length: ${text.length} chars`, `preview: “${text.replace(/\s+/g, ' ').trim().slice(0, 120)}”`] : []), ...aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI', { includeDraft: !text })] })
+        : '⚠️ AI analysis unavailable right now.');
+      return;
+    }
     await sendRich(env, chatId, buildRichFlagship(s, v.parsed, lang), () => buildFlagshipClassic(s, v.parsed, lang), null, lang);
   } catch (e) {
-    await sendMessage(env, chatId, `❌ ${esc(e.message)}`);
+    await sendMessage(env, chatId, isAdmin(userId, env) ? formatAdminReport({ title: 'Private flagship analysis failed', run, outcome: 'no private analysis post', details: [`error: ${e.message}`] }) : '⚠️ AI analysis unavailable right now.');
   }
 }
 
@@ -124,7 +131,7 @@ async function showAdminPanel(chatId, env) {
   const lang = await getLang(env);
   const autoPosts = await getConfig(env, 'auto_posts', 'true');
   const richMode = await getConfig(env, 'rich_mode', 'on');
-  const text = `📣 <b>Admin Control Panel</b> · v6.1.5\n\nChannel language: ${lang === 'fa' ? '🇮🇷 فارسی' : '🇬🇧 English'} · Auto posts: ${autoPosts === 'true' ? '✅ On' : '⏸ Off'} · Rich: ${richMode === 'off' ? '❌ Off' : '✅ On'}\nSend any post now, switch the channel language, tune the AI, or check system status:`;
+  const text = `📣 <b>Admin Control Panel</b> · v${VERSION}\n\nChannel language: ${lang === 'fa' ? '🇮🇷 فارسی' : '🇬🇧 English'} · Auto posts: ${autoPosts === 'true' ? '✅ On' : '⏸ Off'} · Rich: ${richMode === 'off' ? '❌ Off' : '✅ On'}\nSend any post now, switch the channel language, tune the AI, or check system status:`;
   await sendMessage(env, chatId, text, await panelKb(env));
 }
 
@@ -169,10 +176,10 @@ async function handleAIStatus(chatId, env) {
   const lastTime = await getConfig(env, 'last_ai_time', 'Never');
   
   let text = `🤖 <b>AI System Status</b>\n\n`;
-  text += `<b>Gemini 3.5 Flash-Lite:</b> ${geminiTest.ok ? '✅ Active' : `⚠️ ${geminiTest.error}`}\n`;
+  text += `<b>Gemini 3.5 Flash-Lite:</b> ${geminiTest.ok ? '✅ Active' : `⚠️ ${esc(geminiTest.error)}`}\n`;
   text += `<b>OpenRouter:</b> ${env.OPENROUTER_API_KEY ? '✅ Configured' : '⚠️ No Key'}\n`;
-  text += `<b>Last Provider:</b> ${lastProvider}\n`;
-  text += `<b>Last Analysis:</b> ${lastTime}\n`;
+  text += `<b>Last Provider:</b> ${esc(lastProvider)}\n`;
+  text += `<b>Last Analysis:</b> ${esc(lastTime)}\n`;
   text += `\nUse /debug for full API diagnostics.`;
   await sendMessage(env, chatId, text);
 }
@@ -209,6 +216,8 @@ async function handleAutoPosts(chatId, env, msgId = null) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 async function processWebhook(update, env, ctx) {
+  const webhookStartedTs = Date.now();
+  const manualReport = (job, e, outcome = 'no channel post for this job') => formatAdminReport({ title: `Manual ${job} failed`, run: makeRunContext(job, { startedTs: webhookStartedTs }), outcome, details: [`error: ${e.message}`] });
   try {
     if (update.message) {
       const msg = update.message;
@@ -224,7 +233,7 @@ async function processWebhook(update, env, ctx) {
           await copyToAdmin(env, await sendChannelAI(env, text));
           await sendMessage(env, chatId, '✅ Custom AI analysis sent to channel!');
         } catch (e) {
-          await sendMessage(env, chatId, `❌ Error: ${esc(e.message)}`);
+          await sendMessage(env, chatId, manualReport('custom AI analysis', e));
         }
         return;
       }
@@ -242,7 +251,7 @@ async function processWebhook(update, env, ctx) {
       else if (text === '/daily' || text === '📉 Market Report' || text === '📈 Market Report' || text === '/marketreport' || text === '📉 گزارش بازار') await handleDaily(chatId, env);
       else if (text === '/trending' || text === '🔥 Trending' || text === '🔥 ترند') await handleTrending(chatId, env);
       else if (text === '/fng' || text === '🧭 F&G' || text === '🧠 F&G' || text === '/feargreed' || text === '/fg' || text === '🧭 ترس و طمع') await handleFng(chatId, env);
-      else if (text === '🧠 AI Analysis' || text === '🧠 تحلیل AI') await handlePVFlagship(chatId, env);
+      else if (text === '🧠 AI Analysis' || text === '🧠 تحلیل AI') await handlePVFlagship(chatId, userId, env);
       else if (text === '/alerts' || text === '🚨 Alerts' || text === '🚨 هشدارها') await handleAlerts(chatId, env);
       else if (text === '/settings' || text === '⚙️ Settings' || text === '⚙️ تنظیمات') await handleSettings(chatId, env);
       else if (text === '/help' || text === '❓ Help' || text === '❓ راهنما') await handleHelp(chatId, env, userId);
@@ -265,7 +274,7 @@ async function processWebhook(update, env, ctx) {
           await copyToAdmin(env, await sendChannelAI(env));
           await sendMessage(env, chatId, '✅ Done!');
         } catch (e) {
-          await sendMessage(env, chatId, `❌ AI Failed: ${esc(e.message)}`);
+          await sendMessage(env, chatId, manualReport('bundle AI analysis', e));
         }
       }
       else if (text === '/senddaily') {
@@ -291,7 +300,7 @@ async function processWebhook(update, env, ctx) {
           if (text === '/sendweekly') sent = await sendChannelWeekly(env);
           await copyToAdmin(env, sent);
           await sendMessage(env, chatId, '✅ Done!');
-        } catch (e) { await sendMessage(env, chatId, `❌ ${esc(e.message)}`); }
+        } catch (e) { await sendMessage(env, chatId, manualReport(text.replace('/send', '') === 'flagship' ? 'flagship analysis' : text.replace('/send', ''), e)); }
       }
       else if (text === '/sendall') {
         if (!isAdmin(userId, env)) { await sendMessage(env, chatId, '⛔️ Forbidden'); return; }
@@ -300,7 +309,7 @@ async function processWebhook(update, env, ctx) {
           await copyToAdmin(env, await sendChannelAll(env, ctx));
           await sendMessage(env, chatId, '✅ All done! Sticker sent first.');
         } catch (e) {
-          await sendMessage(env, chatId, `❌ Error: ${esc(e.message)}`);
+          await sendMessage(env, chatId, manualReport('send all', e, 'no channel posts'));
         }
       }
       else if (text.startsWith('/aiprompt')) {
@@ -316,7 +325,7 @@ async function processWebhook(update, env, ctx) {
           await copyToAdmin(env, await sendChannelAI(env, prompt));
           await sendMessage(env, chatId, '✅ Custom AI sent to channel!');
         } catch (e) {
-          await sendMessage(env, chatId, `❌ AI Failed: ${esc(e.message)}`);
+          await sendMessage(env, chatId, manualReport('custom AI analysis', e));
         }
       }
       else if (text.startsWith('/')) {
@@ -361,7 +370,7 @@ async function processWebhook(update, env, ctx) {
           const mode = await getConfig(env, 'ai_mode', 'normal');
           const scenario = await getConfig(env, 'scenario', 'neutral');
           const autoPosts = await getConfig(env, 'auto_posts', 'true');
-          await editMessage(env, chatId, msgId, `❌ <b>Error:</b> ${esc(e.message)}`, await panelKb(env));
+          await editMessage(env, chatId, msgId, manualReport(data.replace('send_', '') === 'flagship' ? 'flagship analysis' : data.replace('send_', ''), e), await panelKb(env));
         }
         return;
       }
@@ -432,10 +441,10 @@ async function processWebhook(update, env, ctx) {
             await copyToAdmin(env, await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildAIAnalysis(lastResult, lastToday, lastEmotion, await getLang(env))));
             await sendMessage(env, chatId, '✅ Resent to channel!');
           } else {
-            await sendMessage(env, chatId, '⚠️ No previous analysis found.');
+            await sendMessage(env, chatId, formatAdminReport({ title: 'Resend skipped — no previous analysis', run: makeRunContext('resend AI analysis', { startedTs: webhookStartedTs }), outcome: 'skipped; no channel post', details: ['KV: last:ai_result or last:today missing'] }));
           }
         } catch (e) {
-          await sendMessage(env, chatId, `❌ Error: ${esc(e.message)}`);
+          await sendMessage(env, chatId, manualReport('resend AI analysis', e));
         }
         return;
       }
@@ -486,7 +495,8 @@ async function processWebhook(update, env, ctx) {
     console.error('[BOT] CRASH:', err.message);
     try {
       const chatId = update.message?.chat?.id || update.callback_query?.message?.chat?.id;
-      if (chatId) await sendMessage(env, chatId, `❌ <b>Error:</b> ${esc(err.message)}`);
+      const userId = update.message?.from?.id || update.callback_query?.from?.id;
+      if (chatId) await sendMessage(env, chatId, isAdmin(userId, env) ? manualReport('webhook', err, 'request failed; outcome may be partial') : '❌ <b>Error</b>');
     } catch (e) {}
   }
 }

@@ -6,6 +6,7 @@ import { missingCoinIds, getTopGainersLosers, calculateEmotionState } from '../s
 import { buildAlert, buildAIAnalysis, buildPrice, buildMovers, buildTrending, buildFng } from '../src/posts.js';
 import { buildAIPrompt, isValidAIResponse } from '../src/ai.js';
 import { DEDUP_SKIPPED } from '../src/store.js';
+import { makeRunContext } from '../src/reports.js';
 
 test('coin list uses current CoinGecko IDs (renamed coins not dropped)', () => {
   assert.equal(Object.keys(COINS).length, 32);
@@ -703,13 +704,14 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
   };
   try {
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'or', ALERTS_KV: kv };
-    await sendChannelAI(env);
+    await sendChannelAI(env, null, makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: Date.parse('2026-12-12T08:00:00Z'), startedTs: Date.parse('2026-12-12T08:00:02Z') }));
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
-    assert.ok(notify.text.includes('<b>AI analysis failed</b> — no post was sent to the channel.'), notify.text);
+    assert.ok(notify.text.includes('<b>AI analysis failed</b>'), notify.text);
+    assert.ok(notify.text.includes('version: v6.1.33') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
-    assert.ok(notify.text.includes('• gemini-3.6-flash: circuit open'), notify.text);
-    assert.ok(notify.text.includes('• gemini-3.5-flash-lite #1: invalid response (too short'), notify.text);
+    assert.ok(notify.text.includes('• Google gemini-3.6-flash initial: circuit open'), notify.text);
+    assert.ok(notify.text.includes('• Google gemini-3.5-flash-lite #1 initial: invalid response (too short'), notify.text);
     assert.ok(notify.text.includes('openrouter') && notify.text.includes('HTTP 500'), notify.text);
     assert.ok(!tg.some((b) => String(b.chat_id) === '-100123'), 'channel stays silent');
     assert.ok(getLastAIFailureReasons().length >= 5, 'one reason per failed attempt: lite, nemotron, 3.6, gemma, free');
@@ -762,10 +764,11 @@ test('v6.1.3 flagship: validation failure notify carries the validation errors',
   };
   try {
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', GEMINI_API_KEY: 'g', COINGECKO_API_KEY: 'test', ALERTS_KV: makeKVStub() };
-    await sendChannelFlagship(env);
+    await sendChannelFlagship(env, null, makeRunContext('flagship analysis', { trigger: 'scheduled', cron: '*/30 * * * *', scheduledTs: Date.parse('2026-12-12T09:30:00Z'), startedTs: Date.parse('2026-12-12T09:30:20Z') }));
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
     assert.ok(notify.text.includes('<b>Flagship analysis failed validation</b>'), notify.text);
+    assert.ok(notify.text.includes('2026-12-12 13:00:00 Asia/Tehran') && notify.text.includes('AI attempt 1 started:') && notify.text.includes('shared budget: 120.0s'), notify.text);
     assert.ok(notify.text.includes('source: Gemini'), notify.text);
     assert.ok(notify.text.includes('missing section VERDICT'), notify.text);
     assert.ok(!tg.some((b) => String(b.chat_id) === '-100123'), 'channel stays silent');

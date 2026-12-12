@@ -2,13 +2,14 @@
 import { COINS, ALERT_PRESETS } from './config.js';
 import { fmt, esc } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
-import { getAIAnalysis, getLastAIFailureReasons, getLastAITimedOutSources, getLastAIValidation, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
+import { getAIAnalysis, getLastAIFailureReasons, getLastAITimedOutSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
 import { sendMessage, sendRich, sendPoll, sendChannelSticker } from './telegram.js';
 import { dedupSend, DEDUP_SKIPPED, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
 import { buildMarketState, getMacroEvents, sparkLevels } from './state.js';
 import { buildRichSnapshot, buildRichMorningBrief, buildRichFlagship, buildRichAIAnalysis, buildRichEventFlash, buildRichMacroWatch, buildRichWeekly, buildRichMovers, buildRichMacroCalendar, tehranTime } from './rich.js';
 import { L, footerClassic, regimeName, dateStr } from './i18n.js';
+import { makeRunContext, childRun, formatAdminReport } from './reports.js';
 
 async function getLang(env) { const l = await getConfig(env, 'lang', 'en'); return l === 'fa' ? 'fa' : 'en'; }
 
@@ -193,7 +194,7 @@ async function sendChannelDaily(env) {
   });
 }
 
-async function sendChannelTrending(env) {
+async function sendChannelTrending(env, run = makeRunContext('trending')) {
   ensureChannel(env);
   return await dedupSend(env, 'trending', async () => {
     const trending = await getTrending(env);
@@ -201,7 +202,7 @@ async function sendChannelTrending(env) {
       // v6.1.14: same silent-skip trap as Futures — the replay showed the
       // trending job skipping with no trace on a CoinGecko-429 day.
       console.log('[TRENDING] No data, staying silent');
-      await notifyAdmin(env, '⚠️ <b>Trending skipped — no data</b>\nNo trending data was available (CoinGecko/CMC), so no post was sent to the channel.');
+      await notifyAdmin(env, formatAdminReport({ title: 'Trending skipped — no data', run, outcome: 'skipped; no channel post', details: ['source: CoinGecko/CMC returned no trending data'] }));
       return;
     }
     return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildTrending(trending, await trendingPriceMap(env), await getLang(env)));
@@ -222,7 +223,8 @@ async function sendChannelFng(env) {
 // posts), so the sticker never lands alone. Best-effort: a sticker
 // failure never blocks the analysis; the admin hears about a skip
 // (the bundle used to go silent on this, 2026-11-13).
-async function sendStickerBeforeAnalysis(env) {
+async function sendStickerBeforeAnalysis(env, parentRun = makeRunContext('AI analysis')) {
+  const run = childRun(parentRun, `${parentRun.job} sticker`);
   try {
     const status = await sendChannelSticker(env);
     if (status === 'sent') { console.log('[AI] ✅ Sticker sent before analysis'); return; }
@@ -231,13 +233,14 @@ async function sendStickerBeforeAnalysis(env) {
     // binding degrades dedup/state too, and the next skip is diagnosable
     // from the PV alone.
     const kvState = env.ALERTS_KV ? '' : ' (KV binding: missing)';
-    await notifyAdmin(env, `⚠️ <b>Sticker skipped before AI analysis</b> — no sticker was sent to the channel (${esc(status)}). Check the sticker set / file_id.${kvState}`);
+    await notifyAdmin(env, formatAdminReport({ title: 'Sticker skipped before AI analysis', run, outcome: 'partial; sticker skipped, analysis continues', details: [`status: ${status}`, 'check: sticker set / file_id', ...(kvState ? ['KV binding: missing'] : [])] }));
   } catch (e) {
     console.error('[AI] ❌ Sticker before analysis:', e.message);
+    await notifyAdmin(env, formatAdminReport({ title: 'Sticker failed before AI analysis', run, outcome: 'partial; sticker skipped, analysis continues', details: [`error: ${e.message}`] }));
   }
 }
 
-async function sendChannelAI(env, customPrompt = null) {
+async function sendChannelAI(env, customPrompt = null, run = makeRunContext(customPrompt ? 'custom AI analysis' : 'bundle AI analysis')) {
   ensureChannel(env);
   return await dedupSend(env, 'ai', async () => {
     const mode = await getConfig(env, 'ai_mode', 'normal');
@@ -263,10 +266,7 @@ async function sendChannelAI(env, customPrompt = null) {
 
     if (!aiResult) {
       console.error('[AI] Analysis failed from all providers; staying silent in channel');
-      if (env.ADMIN_ID) {
-        const reasons = getLastAIFailureReasons().slice(0, 8).map((r) => `• ${esc(r)}`).join('\n');
-        try { await sendMessage(env, env.ADMIN_ID, '⚠️ <b>AI analysis failed</b> — no post was sent to the channel.' + (reasons ? `\n${reasons}` : '')); } catch (e) {}
-      }
+      await notifyAdmin(env, formatAdminReport({ title: 'AI analysis failed', run, outcome: 'no channel post', details: aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI') }));
       return;
     }
 
@@ -279,13 +279,13 @@ async function sendChannelAI(env, customPrompt = null) {
     }
 
     const lang = await getLang(env);
-    await sendStickerBeforeAnalysis(env);
+    await sendStickerBeforeAnalysis(env, run);
     return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichAIAnalysis(aiResult, today, emotion, lang), () => buildAIAnalysis(aiResult, today, emotion, lang), null, lang);
     await storeSnapshot(env, today);
   });
 }
 
-async function sendChannelFutures(env) {
+async function sendChannelFutures(env, run = makeRunContext('futures')) {
   ensureChannel(env);
   return await dedupSend(env, 'futures', async () => {
     const symbols = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'HYPEUSDT', 'DOGEUSDT'];
@@ -298,7 +298,7 @@ async function sendChannelFutures(env) {
       // v6.1.14: a no-data skip used to die in console.log only — Futures
       // missed all 3 bundle ticks on 2026-11-13 with nobody told.
       console.log('[FUTURES] No data, staying silent');
-      await notifyAdmin(env, '⚠️ <b>Futures skipped — no data</b>\nBinance futures returned no data for any of the 6 symbols, so no post was sent to the channel.');
+      await notifyAdmin(env, formatAdminReport({ title: 'Futures skipped — no data', run, outcome: 'skipped; no channel post', details: [`source: Binance futures returned no data for any of ${symbols.length} symbols`, `symbols: ${symbols.join(', ')}`] }));
       return;
     }
     const snap = await getSnapshot(env);
@@ -306,13 +306,13 @@ async function sendChannelFutures(env) {
   });
 }
 
-async function sendChannelMovers(env) {
+async function sendChannelMovers(env, run = makeRunContext('top movers')) {
   ensureChannel(env);
   return await dedupSend(env, 'movers', async () => {
     console.log('[MOVERS] Starting send...');
     const gl = await getTopGainersLosers(env);
     console.log('[MOVERS] Data:', gl ? `G:${gl.gainers?.length} L:${gl.losers?.length}` : 'null');
-    if (!gl || (!gl.gainers?.length && !gl.losers?.length)) { console.log('[MOVERS] No data, staying silent'); return; }
+    if (!gl || (!gl.gainers?.length && !gl.losers?.length)) { console.log('[MOVERS] No data, staying silent'); await notifyAdmin(env, formatAdminReport({ title: 'Top movers skipped — no data', run, outcome: 'skipped; no channel post', details: ['source: Binance/CoinGecko movers returned no gainers or losers'] })); return; }
     const lang = await getLang(env);
     return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichMovers(gl, lang), () => buildMovers(gl, lang), null, lang);
   });
@@ -325,7 +325,7 @@ async function sendWithTimeout(fn, env, name, timeoutMs = 35000) {
   ]);
 }
 
-async function sendChannelAll(env, ctx) {
+async function sendChannelAll(env, ctx, run = makeRunContext('send all')) {
   await dedupSend(env, 'all_bundle', async () => {
     // v6.1.19: no opener sticker here anymore — the sticker rides inside
     // sendChannelAI, right before the AI Daily post it belongs to.
@@ -334,11 +334,11 @@ async function sendChannelAll(env, ctx) {
     const senders = [
       { name: 'Price', fn: sendChannelPrice }, 
       { name: 'Volume', fn: sendChannelVolume },
-      { name: 'AI Daily', fn: sendChannelAI }, 
-      { name: 'Trending', fn: sendChannelTrending },
+      { name: 'AI Daily', fn: (e) => sendChannelAI(e, null, childRun(run, 'send all / bundle AI analysis')) },
+      { name: 'Trending', fn: (e) => sendChannelTrending(e, childRun(run, 'send all / trending')) },
       { name: 'F&G', fn: sendChannelFng }, 
-      { name: 'Futures', fn: sendChannelFutures },
-      { name: 'Movers', fn: sendChannelMovers },
+      { name: 'Futures', fn: (e) => sendChannelFutures(e, childRun(run, 'send all / futures')) },
+      { name: 'Movers', fn: (e) => sendChannelMovers(e, childRun(run, 'send all / top movers')) },
     ];
     for (const s of senders) {
       try {
@@ -351,6 +351,8 @@ async function sendChannelAll(env, ctx) {
       }
     }
     console.log('[SEND ALL]\n' + results.join('\n'));
+    const failures = results.filter(r => r.startsWith('❌'));
+    if (failures.length) await notifyAdmin(env, formatAdminReport({ title: 'Send all failures', run, outcome: failures.length === results.length ? 'no channel posts' : 'partial; other jobs continued', details: results }));
     if (results.every(r => r.startsWith('❌'))) throw new Error('All sends failed');
     return sent;
   });
@@ -399,20 +401,21 @@ async function sendChannelMorningBrief(env, shared = null) {
 // so nothing reset the diagnostics — and appending both printed the
 // Gemini + Workers AI failures twice in the admin notice. The retry's
 // reasons are shown only when a retry actually ran (attempt 2).
-export function buildFlagshipFailureDetail({ source, text, preview, errors, attempt, firstReasons, reasons }) {
+export function buildFlagshipFailureDetail({ source, text, preview, errors, attempt, firstReasons, reasons, firstMeta = [], meta = [] }) {
   return [
     `source: ${source || 'unknown'}`,
     ...(text ? [`rejected draft: ${text.length} chars`, ...(preview ? [`preview: “${preview}”`] : [])] : ['AI returned no result']),
-    ...errors.slice(0, 3),
+    ...errors.slice(0, 6).map((e) => `validation error: ${e}`),
     ...(attempt === 1 ? ['retry skipped: shared 120s budget exhausted'] : []),
     // v6.1.30: 4+4, not 2+2 — the Dec 8/9 notices hid whether steps 5-6
     // ever ran; the full failure list is the diagnosis.
-    ...firstReasons.slice(0, 7),
-    ...(attempt === 2 ? reasons.slice(0, 7) : []),
+    ...firstMeta,
+    ...firstReasons,
+    ...(attempt === 2 ? [...meta, ...reasons] : []),
   ];
 }
 
-async function sendChannelFlagship(env, shared = null) {
+async function sendChannelFlagship(env, shared = null, run = makeRunContext('flagship analysis')) {
   ensureChannel(env);
   return await dedupSend(env, 'flagship', async () => {
     const s = shared ?? await getFreshState(env);
@@ -469,6 +472,7 @@ async function sendChannelFlagship(env, shared = null) {
     const firstErrors = v?.errors || [];
     const firstReasons = getLastAIFailureReasons();
     const firstTimedOut = getLastAITimedOutSources();
+    const firstDiagnostics = getLastAIRunDiagnostics();
     if (!v?.ok) {
       const errs = v ? v.errors.join('; ') : 'AI unavailable';
       console.error('[FLAGSHIP] draft rejected:', errs);
@@ -512,19 +516,20 @@ async function sendChannelFlagship(env, shared = null) {
       const preview = text ? text.replace(/\s+/g, ' ').trim().slice(0, 120) : '';
       const detail = buildFlagshipFailureDetail({
         source: result?.source || firstSource, text, preview, errors, attempt, firstReasons, reasons,
+        firstMeta: aiDiagnosticsDetails(firstDiagnostics, 'AI attempt 1', { includeDraft: false }).slice(0, 1),
+        meta: attempt === 2 ? aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI attempt 2', { includeDraft: false }).slice(0, 1) : [],
       });
       // Keep the rejected draft for inspection — the notice alone cannot show
       // whether the model stopped early (truncated) or skipped the sections.
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text || null, reasons: attempt === 2 ? [...firstReasons, ...reasons] : firstReasons, attempt }, 7 * 86400);
       await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, attempt, errors }, 7 * 86400);
-      const block = detail.slice(0, 20).map((l) => `• ${esc(l)}`).join('\n');
-      await notifyAdmin(env, '⚠️ <b>Flagship analysis failed validation</b> — no post was sent to the channel.' + (block ? `\n${block}` : ''));
+      await notifyAdmin(env, formatAdminReport({ title: 'Flagship analysis failed validation', run, outcome: 'no channel post', details: [`attempts: ${attempt}; shared budget: 120.0s`, ...detail] }));
       return;
     }
     // v6.1.23: durable pre-send trace — if sendRich throws, the loud
     // dispatch catch notifies, and this record shows validation had passed.
     await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: true, source: result?.source || firstSource || null, draftLen: text?.length || 0, attempt }, 7 * 86400);
-    await sendStickerBeforeAnalysis(env);
+    await sendStickerBeforeAnalysis(env, run);
     const sent = await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichFlagship(s, v.parsed, lang), () => buildFlagshipClassic(s, v.parsed, lang), null, lang);
     const recs = (await kvGetJSON(env, 'scen:records')) || [];
     recs.push({ ts: Date.now(), btc: s.prices.find((c) => c.id === 'bitcoin')?.current_price || 0, scenarios: v.parsed.scenarios.map(({ kind, lean, level, side }) => ({ kind, lean, level, side })) });
@@ -583,7 +588,7 @@ async function sendChannelWeekly(env, shared = null) {
 
 const macroKey = (e) => `${e.title}|${e.ts}`;
 
-async function checkMacroEvents(env, shared = null) {
+async function checkMacroEvents(env, shared = null, run = makeRunContext('macro watcher')) {
   ensureChannel(env);
   const lang = await getLang(env);
   const T = L(lang);
@@ -615,9 +620,12 @@ async function checkMacroEvents(env, shared = null) {
       // v6.1.24: the flash AI call runs BEFORE the flagship dispatch on the
       // same tick and used the default 90s deadline — bound to 45s so a
       // flashed event cannot stall the flagship's start.
+      const flashRun = childRun(run, `event flash: ${e.title}`);
       const aiResult = await getAIAnalysis(env, buildFlashPrompt(s, e, lang), { raw: true, deadline: Date.now() + 45000 });
       let aiText = aiResult?.text ?? null;
-      if (aiText && !validateGrounded(aiText, s, [e]).ok) aiText = null;
+      const grounded = aiText ? validateGrounded(aiText, s, [e]) : null;
+      if (aiText && !grounded.ok) aiText = null;
+      if (!aiText) await notifyAdmin(env, formatAdminReport({ title: 'Event flash AI unavailable', run: flashRun, outcome: 'partial; deterministic channel post continues', details: [...(grounded?.bad?.length ? [`validation error: ungrounded numbers [${grounded.bad.join(', ')}]`, `rejected draft source: ${aiResult?.source || 'unknown'}; length: ${aiResult.text.length} chars`] : []), ...aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI')] }));
       if (!aiText) {
         const btc = s.prices.find((c) => c.id === 'bitcoin') || {};
         aiText = lang === 'fa'

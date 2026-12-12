@@ -1,8 +1,8 @@
 // ═══════════════════════════════════════════════════════════════
-//  TRADEAGENT IV HYBRID v6.1.32 — Gemini-first retries and repair; external fallback only in emergency
+//  TRADEAGENT IV HYBRID v6.1.33 — precise admin error reports; Gemini-first retries and repair
 // ═══════════════════════════════════════════════════════════════
 // Worker entry: cron + HTTP router (webhook, /admin, /debug).
-import { CRON_PRICE, CRON_BUNDLE, CRON_MOVERS, COINS, TIER_1, TIER_2, TIER_3 } from './config.js';
+import { VERSION, CRON_PRICE, CRON_BUNDLE, CRON_MOVERS, COINS, TIER_1, TIER_2, TIER_3 } from './config.js';
 import { checkSecret, esc } from './utils.js';
 import { getCoins, getCoinsCG, getCoinsCMC, getCoinsBinance, getBinanceFutures, getFearGreed, getTopGainersLosers } from './data.js';
 import { testGeminiConnection } from './ai.js';
@@ -10,6 +10,7 @@ import { tgMethod, getStickerFileId, sendChannelSticker, copyToAdmin } from './t
 import { getConfig } from './store.js';
 import { checkAlerts, sendChannelPrice, sendChannelVolume, sendChannelDaily, sendChannelAI, sendChannelTrending, sendChannelFng, sendChannelFutures, sendChannelMovers, sendChannelAll, sendChannelMorningBrief, sendChannelFlagship, sendChannelWeekly, sendChannelMacroCalendar, checkMacroEvents, getFreshState, tehranParts, cronDispatch, normalizeTickTs, notifyAdmin } from './senders.js';
 import { processWebhook } from './bot.js';
+import { makeRunContext, formatAdminReport } from './reports.js';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 23. CRON HANDLER — Sticker FIRST in bundle
@@ -23,6 +24,9 @@ async function handleCron(event, env) {
   // a seconds-epoch scheduledTime replays as the wrong minute (21:58) and
   // silently skips every product (2026-11-12).
   const tickTs = normalizeTickTs(event.scheduledTime);
+  const cronStartedTs = Date.now();
+  const scheduledRun = (job, startedTs = Date.now()) => makeRunContext(job, { trigger: 'scheduled', cron, scheduledTs: tickTs, startedTs });
+  let activeRun = scheduledRun('cron tick', cronStartedTs);
   
   try {
     const autoPosts = await getConfig(env, 'auto_posts', 'true');
@@ -38,20 +42,23 @@ async function handleCron(event, env) {
       // rebuilding per product blew the free-plan 50-subrequest cap
       // (measured 55 on a healthy flagship tick) and silently killed
       // flagship/brief/macro while the price post survived (2026-11-11/12).
+      activeRun = scheduledRun('price snapshot', cronStartedTs);
       const s = await getFreshState(env);
       await sendChannelPrice(env, s);
       // v6 products ride this pattern, dispatched by Tehran clock.
-      await checkMacroEvents(env, s).catch((e) => console.error('[CRON] Watcher:', e.message));
-      const dispatch = { macro: sendChannelMacroCalendar, brief: sendChannelMorningBrief, flagship: sendChannelFlagship, weekly: sendChannelWeekly, trending: sendChannelTrending, volume: sendChannelVolume, daily: sendChannelDaily };
+      const watcherRun = scheduledRun('macro watcher');
+      await checkMacroEvents(env, s, watcherRun).catch(async (e) => { console.error('[CRON] Watcher:', e.message); await notifyAdmin(env, formatAdminReport({ title: 'Macro watcher failed', run: watcherRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
+      const dispatch = { macro: () => sendChannelMacroCalendar(env, s), brief: () => sendChannelMorningBrief(env, s), flagship: (run) => sendChannelFlagship(env, s, run), weekly: () => sendChannelWeekly(env, s), trending: (run) => sendChannelTrending(env, run), volume: () => sendChannelVolume(env), daily: () => sendChannelDaily(env) };
       console.log(`[CRON] Dispatch tick ${tehranParts(tickTs).hm} (wall ${tehranParts().hm})`);
       for (const job of cronDispatch(tehranParts(tickTs))) {
-        try { await dispatch[job](env, s); console.log(`[CRON] ✅ dispatched ${job}`); }
+        const run = scheduledRun(job === 'flagship' ? 'flagship analysis' : job);
+        try { await dispatch[job](run); console.log(`[CRON] ✅ dispatched ${job}`); }
         catch (e) {
           // A throw inside a dispatched job used to die in console.error
           // only — no post, no PV notice (flagship 21:00, 2026-11-12).
           // Make it loud: the admin hears about every dispatch failure.
           console.error(`[CRON] ❌ ${job}:`, e.message);
-          await notifyAdmin(env, `⚠️ <b>[CRON] ${job} failed at ${tehranParts(tickTs).hm}</b> — no post was sent to the channel.\n• ${esc(e.message)}`);
+          await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${job} failed`, run, outcome: 'no channel post for this job', details: [`error: ${e.message}`] }));
         }
       }
     }
@@ -61,32 +68,36 @@ async function handleCron(event, env) {
       // sendChannelAI, right before the AI analysis it belongs to (so a
       // failed or dedup-skipped AI never leaves an orphan sticker).
       const tasks = [
-        { name: 'AI', fn: sendChannelAI, delay: 0 },
-        { name: 'F&G', fn: sendChannelFng, delay: 5000 },
-        { name: 'Futures', fn: sendChannelFutures, delay: 10000 },
+        { name: 'AI', job: 'bundle AI analysis', fn: (run) => sendChannelAI(env, null, run), delay: 0 },
+        { name: 'F&G', job: 'bundle Fear & Greed', fn: () => sendChannelFng(env), delay: 5000 },
+        { name: 'Futures', job: 'bundle futures', fn: (run) => sendChannelFutures(env, run), delay: 10000 },
       ];
       for (const task of tasks) {
         if (task.delay > 0) await new Promise(r => setTimeout(r, task.delay));
+        const run = scheduledRun(task.job);
         try {
-          await task.fn(env);
+          await task.fn(run);
           console.log(`[CRON] ✅ ${task.name}`);
         } catch (e) {
           console.error(`[CRON] ❌ ${task.name}: ${e.message}`);
+          await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${task.job} failed`, run, outcome: 'no channel post for this job; bundle continues', details: [`error: ${e.message}`] }));
         }
       }
     }
     else if (cron === CRON_MOVERS) {
       console.log('[CRON] Top Movers (09:00/15:00/21:00 UTC)');
-      await sendChannelMovers(env);
+      activeRun = scheduledRun('top movers', cronStartedTs);
+      await sendChannelMovers(env, activeRun);
     }
     else {
       console.log(`[CRON] Unknown pattern: ${cron}`);
+      await notifyAdmin(env, formatAdminReport({ title: 'Unknown cron pattern', run: activeRun, outcome: 'skipped; no channel post', details: [`pattern: ${cron}`] }));
     }
   } catch (err) {
     // A throw before dispatch (e.g. getFreshState failing on all price
     // APIs) used to die in console.error only — no post, no PV notice.
     console.error(`[CRON ERROR] ${cron}: ${err.message}`);
-    await notifyAdmin(env, `⚠️ <b>[CRON] ${cron} failed at ${tehranParts(tickTs).hm}</b> — no post was sent to the channel.\n• ${esc(err.message)}`);
+    await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${activeRun.job} failed`, run: activeRun, outcome: 'no channel post for this job', details: [`error: ${err.message}`] }));
   }
 }
 
@@ -117,33 +128,35 @@ async function routeAdmin(request, env, ctx) {
   }
   const url = new URL(request.url);
   const type = url.searchParams.get('type') || 'price';
+  const run = makeRunContext(type === 'ai' ? 'bundle AI analysis' : type === 'flagship' ? 'flagship analysis' : type === 'watch' ? 'macro watcher' : type);
   let sent;
   try {
     if (type === 'price') sent = await sendChannelPrice(env);
     if (type === 'volume') sent = await sendChannelVolume(env);
     if (type === 'daily') sent = await sendChannelDaily(env);
-    if (type === 'ai') sent = await sendChannelAI(env);
-    if (type === 'trending') sent = await sendChannelTrending(env);
+    if (type === 'ai') sent = await sendChannelAI(env, null, run);
+    if (type === 'trending') sent = await sendChannelTrending(env, run);
     if (type === 'fng') sent = await sendChannelFng(env);
-    if (type === 'futures') sent = await sendChannelFutures(env);
-    if (type === 'movers') sent = await sendChannelMovers(env);
-    if (type === 'all') sent = await sendChannelAll(env, ctx);
+    if (type === 'futures') sent = await sendChannelFutures(env, run);
+    if (type === 'movers') sent = await sendChannelMovers(env, run);
+    if (type === 'all') sent = await sendChannelAll(env, ctx, run);
     if (type === 'alert') {
       const { data } = await getCoins(env);
       await checkAlerts(env, data);
     }
     if (type === 'macro') sent = await sendChannelMacroCalendar(env);
     if (type === 'brief') sent = await sendChannelMorningBrief(env);
-    if (type === 'flagship') sent = await sendChannelFlagship(env);
+    if (type === 'flagship') sent = await sendChannelFlagship(env, null, run);
     if (type === 'weekly') sent = await sendChannelWeekly(env);
-    if (type === 'watch') await checkMacroEvents(env);
+    if (type === 'watch') await checkMacroEvents(env, null, run);
     if (type === 'sticker') {
-      await sendChannelSticker(env);
+      const status = await sendChannelSticker(env);
+      if (status !== 'sent') return new Response(formatAdminReport({ title: 'Sticker skipped', run, outcome: 'skipped; no channel sticker', details: [`status: ${status}`] }), { status: 500 });
     }
     await copyToAdmin(env, sent);
     return new Response('✅ Sent!', { status: 200 });
   } catch (e) {
-    return new Response(`❌ ${e.message}`, { status: 500 });
+    return new Response(formatAdminReport({ title: `Manual ${type} failed`, run, outcome: 'no channel post for this job', details: [`error: ${e.message}`] }), { status: 500 });
   }
 }
 
@@ -162,7 +175,7 @@ async function handleDebug(env) {
     tier1: Object.keys(TIER_1).length,
     tier2: Object.keys(TIER_2).length,
     tier3: Object.keys(TIER_3).length,
-    version: '6.1.32',
+    version: VERSION,
   };
 
   if (env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHANNEL_ID) {
@@ -225,8 +238,8 @@ async function handleHttp(request, env, ctx) {
   }
   if (path === '/' && request.method === 'GET') {
     return new Response(
-      `TradeAgent IV HYBRID v6.1.32 — AI-Powered Crypto Intelligence\n\n` +
-      `Backend: v6.1.32 (Market State, Regime Engine v2, rich delivery, flagship AI products, macro watcher)\n` +
+      `TradeAgent IV HYBRID v${VERSION} — AI-Powered Crypto Intelligence\n\n` +
+      `Backend: v${VERSION} (Market State, Regime Engine v2, rich delivery, flagship AI products, macro watcher)\n` +
       `UI: Plain <blockquote> for all sections + Gemini Priority + Updated Commands\n\n` +
       `Routes:\n` +
       `  POST /webhook  → Telegram webhook\n` +

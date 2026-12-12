@@ -10,7 +10,7 @@
 ![Telegram Bot](https://img.shields.io/badge/Telegram-2CA5E0?style=flat-square&logo=telegram&logoColor=white)
 ![AI Models](https://img.shields.io/badge/AI-Gemini%20%7C%20OpenRouter-blueviolet?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
-![Version](https://img.shields.io/badge/Version-6.1.32-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-6.1.33-orange?style=flat-square)
 
 ---
 
@@ -58,6 +58,7 @@ On demand via the bot/admin: Volume Leaders (⚡ = unusual volume), Daily Intell
 src/
   config.js    coins, cron schedule, endpoints, constants
   utils.js     formatting, escaping, fetch timeouts
+  reports.js   precise, Telegram-safe admin failure reports
   data.js      price failover, movers, futures, global, trending, F&G
   ai.js        Gemini/OpenRouter chains, prompt, cache, circuit breakers
   store.js     KV: snapshots, config, user state, dedup
