@@ -61,14 +61,14 @@ async function getDefi(env) {
   const key = env?.COINGECKO_API_KEY;
   const chart = (id) => safe(`stable ${id}`, () => api(`${COINGECKO_BASE}/coins/${id}/market_chart?vs_currency=usd&days=7`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1));
   const [chains, usdt, usdc] = await Promise.all([
-    api('https://api.llama.fi/v2/chains'), chart('tether'), chart('usd-coin'),
+    safe('defillama chains', () => api('https://api.llama.fi/v2/chains')), chart('tether'), chart('usd-coin'),
   ]);
   const tvl = Array.isArray(chains) ? chains.reduce((a, c) => a + (c.tvl || 0), 0) : null;
   let nowCap = 0, prevCap = 0;
-  for (const c of [usdt, usdc]) {
-    const caps = c?.market_caps || [];
-    if (caps.length >= 2) { nowCap += caps[caps.length - 1][1]; prevCap += caps[0][1]; }
-  }
+  const capSeries = [usdt, usdc].map((c) => c?.market_caps || []);
+  if (capSeries.every((caps) => caps.length >= 2 && caps[0][1] > 0 && caps[caps.length - 1][1] > 0)) {
+    for (const caps of capSeries) { nowCap += caps[caps.length - 1][1]; prevCap += caps[0][1]; }
+  } // one missing leg is not total stablecoin supply
   return {
     tvl,
     stableSupply: nowCap || null,
@@ -152,22 +152,37 @@ async function getNews() {
       const xml = await r.text();
       for (const m of xml.matchAll(/<item>[\s\S]*?<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>[\s\S]*?<pubDate>([\s\S]*?)<\/pubDate>/g)) {
         const title = decodeEntities(m[1].replace(/<[^>]+>/g, '').trim());
-        if (title && NEWS_KEEP.test(title)) items.push({ title, src, ts: Date.parse(m[2]) || 0, impact: NEWS_HOT.test(title) ? 'high' : 'normal' });
+        const ts = Date.parse(m[2]);
+        if (title && NEWS_KEEP.test(title) && ts > 0) items.push({ title, src, ts, impact: NEWS_HOT.test(title) ? 'high' : 'normal' });
       }
     } catch (e) { console.error('[STATE] RSS', src, e.message); }
   }));
+  // A headline price is only true at publication: undated, future-dated
+  // and >36h items are not current-market evidence (10 min of feed clock
+  // skew is not future-dating). Dedup the same story across feeds by
+  // normalized title before the per-topic cap.
+  const now = Date.now();
+  const seen = new Set();
+  const fresh = items.filter((it) => it.ts <= now + 10 * 60000 && now - it.ts <= 36 * 3600000)
+    .sort((a, b) => b.ts - a.ts)
+    .filter((it) => { const k = it.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); if (seen.has(k)) return false; seen.add(k); return true; });
   // Dec 5 21:00: the 8 freshest matches were one cluster (quantum x3) and
-  // crowded out the Dec-4 Metaplanet / payrolls / Nvidia stories. Cap each
-  // topic at 2 so the kept list spans the day's stories, not one cluster.
+  // crowded out other stories. Cap each topic at 2.
   const perTopic = {};
-  const out = [];
-  for (const it of items.sort((a, b) => b.ts - a.ts)) {
-    const topic = newsTopic(it.title) || 'misc';
-    perTopic[topic] = (perTopic[topic] || 0) + 1;
-    if (perTopic[topic] <= 2) out.push(it);
-    if (out.length >= 12) break;
+  const capped = fresh.filter((it) => { const t = newsTopic(it.title) || 'misc'; perTopic[t] = (perTopic[t] || 0) + 1; return perTopic[t] <= 2; });
+  // Reserve up to two shown slots for the persistent watchlist, which a
+  // fresh cluster otherwise crowds out even when it is inside 36h.
+  const watchTopics = new Set(['tether', 'usdt', 'strategy', 'saylor', 'buffett', 'berkshire', 'uniswap', 'uni']);
+  const watch = [];
+  for (const it of capped) {
+    const topics = newsTopics(it.title).filter((t) => watchTopics.has(t));
+    if (topics.length && !watch.some((w) => newsTopics(w.title).some((t) => topics.includes(t)))) watch.push(it);
+    if (watch.length === 2) break;
   }
-  return out;
+  const shown = [...watch];
+  for (const it of capped) { if (shown.length >= 8) break; if (!shown.includes(it)) shown.push(it); }
+  shown.sort((a, b) => b.ts - a.ts);
+  return [...shown, ...capped.filter((it) => !shown.includes(it))].slice(0, 12);
 }
 
 async function getBtcSpark(env) {
@@ -184,9 +199,9 @@ async function getBtcSpark(env) {
 
 function computeRegime(s, prev = null) {
   const btc = (s.prices || []).find((c) => c.id === 'bitcoin') || {};
-  const btc24 = btc.price_change_percentage_24h || 0;
-  const btc7d = btc.price_change_percentage_7d_in_currency || 0;
-  const fng = s.fearGreed?.now ?? 50;
+  const btc24 = btc.price_change_percentage_24h ?? null;
+  const btc7d = btc.price_change_percentage_7d_in_currency ?? null;
+  const fng = s.fearGreed?.now ?? null;
   const fngDelta = (s.fearGreed?.now != null && s.fearGreed?.yday != null) ? s.fearGreed.now - s.fearGreed.yday : 0;
   const funding = s.derivatives?.fundingBtc ?? null;        // % per 8h
   const oiDelta = s.derivatives?.oiDeltaPct ?? null;        // vs prev state
@@ -195,18 +210,18 @@ function computeRegime(s, prev = null) {
 
   const parts = []; // {txt, w} — w = signed contribution
   const add = (txt, w) => { if (w) parts.push({ txt, w }); };
-  add(`BTC 7d ${btc7d >= 0 ? '+' : ''}${btc7d.toFixed(1)}%`, clamp(btc7d, -15, 15) * 1.2);
-  add(`BTC 24h ${btc24 >= 0 ? '+' : ''}${btc24.toFixed(1)}%`, clamp(btc24, -10, 10) * 1.0);
-  add(`Fear & Greed ${fng}${fngDelta ? ` (${fngDelta >= 0 ? '+' : ''}${fngDelta})` : ''}`, (fng - 50) * 0.35 + clamp(fngDelta, -15, 15) * 0.8);
+  if (btc7d != null) add(`BTC 7d ${btc7d >= 0 ? '+' : ''}${btc7d.toFixed(1)}%`, clamp(btc7d, -15, 15) * 1.2);
+  if (btc24 != null) add(`BTC 24h ${btc24 >= 0 ? '+' : ''}${btc24.toFixed(1)}%`, clamp(btc24, -10, 10) * 1.0);
+  if (fng != null) add(`Fear & Greed ${fng}${fngDelta ? ` (${fngDelta >= 0 ? '+' : ''}${fngDelta})` : ''}`, (fng - 50) * 0.35 + clamp(fngDelta, -15, 15) * 0.8);
   if (stableDelta != null) add(`Stablecoin supply 7d ${stableDelta >= 0 ? '+' : ''}${stableDelta.toFixed(2)}%`, clamp(stableDelta, -3, 3) * 3);
   if (funding != null && funding > 0.05) add(`Funding hot at ${funding.toFixed(3)}%`, -8);
   if (funding != null && funding < -0.03) add(`Funding negative at ${funding.toFixed(3)}% (shorts crowded)`, 6);
-  if (dvol != null && dvol > 60) add(`DVOL elevated at ${dvol.toFixed(0)}`, -5);
+  if (dvol != null && dvol > 60) add(`${s.derivatives?.dvolKind === 'RV7d' ? 'Realized vol 7d' : 'DVOL'} elevated at ${dvol.toFixed(0)}`, -5);
 
   const score = Math.round(clamp(50 + parts.reduce((a, p) => a + p.w, 0), 0, 100));
   let label = score >= 62 ? 'RISK_ON' : score <= 38 ? 'RISK_OFF' : 'RANGE';
-  if (fng <= 15 && btc7d < -8) label = 'CAPITULATION';
-  else if (fng >= 82 && btc7d > 8) label = 'EUPHORIA';
+  if (fng != null && fng <= 15 && btc7d != null && btc7d < -8) label = 'CAPITULATION';
+  else if (fng != null && fng >= 82 && btc7d != null && btc7d > 8) label = 'EUPHORIA';
   else if (funding != null && Math.abs(funding) > 0.05 && oiDelta != null && oiDelta > 5) label = 'SQUEEZE_RISK';
 
   const reasons = parts.sort((a, b) => Math.abs(b.w) - Math.abs(a.w)).slice(0, 3).map((p) => p.txt);
@@ -244,9 +259,9 @@ async function buildMarketState(env, prev = null) {
     source,
     prices: data,
     global: {
-      marketCap: g.total_market_cap?.usd || 0,
-      volume24h: g.total_volume?.usd || 0,
-      btcDominance: g.market_cap_percentage?.btc || 0,
+      marketCap: g.total_market_cap?.usd ?? null,
+      volume24h: g.total_volume?.usd ?? null,
+      btcDominance: g.market_cap_percentage?.btc ?? null,
     },
     fearGreed: {
       now: fear?.data?.[0] ? parseInt(fear.data[0].value) : null,
@@ -280,4 +295,4 @@ function sparkLevels(points) {
   return { h24: mm(last24).high, l24: mm(last24).low, h7: mm(points).high, l7: mm(points).low };
 }
 
-export { buildMarketState, computeRegime, sparkLevels, realizedVol, getMacro as getMacroEvents, newsTopic, newsTopics };
+export { buildMarketState, computeRegime, sparkLevels, realizedVol, getMacro as getMacroEvents, getNews, newsTopic, newsTopics };

@@ -1,11 +1,11 @@
 // TradeAgent IV — alert logic, market-data collection, channel senders.
-import { COINS, ALERT_PRESETS } from './config.js';
+import { COINS, ALERT_PRESETS, VERSION } from './config.js';
 import { fmt, esc } from './utils.js';
-import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
+import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
 import { getAIAnalysis, getLastAIFailureReasons, getLastAITimedOutSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
-import { sendMessage, sendRich, sendPoll, sendChannelSticker } from './telegram.js';
-import { dedupSend, DEDUP_SKIPPED, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
+import { sendMessage, sendRich, sendPoll, sendChannelStickerDetailed, tgMethod } from './telegram.js';
+import { dedupSend, DEDUP_SKIPPED, sendOutcome, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
 import { buildMarketState, getMacroEvents, sparkLevels } from './state.js';
 import { buildRichSnapshot, buildRichMorningBrief, buildRichFlagship, buildRichAIAnalysis, buildRichEventFlash, buildRichMacroWatch, buildRichWeekly, buildRichMovers, buildRichMacroCalendar, tehranTime } from './rich.js';
 import { L, footerClassic, regimeName, dateStr } from './i18n.js';
@@ -25,11 +25,12 @@ async function getAlertState(env, key) {
 }
 
 async function setAlertState(env, key, enabled) {
-  if (!env.ALERTS_KV) return;
+  if (!env.ALERTS_KV) return false;
   try {
     if (enabled) await env.ALERTS_KV.put(`alert:cfg:${key}`, '1');
     else await env.ALERTS_KV.delete(`alert:cfg:${key}`);
-  } catch (e) {}
+    return true;
+  } catch (e) { console.error(`[KV] alert ${key} failed:`, e.message); return false; }
 }
 
 async function getAlertLast(env, key) {
@@ -95,12 +96,11 @@ async function checkAlerts(env, coins) {
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 async function collectMarketData(env) {
-  const [{ source, data }, globalData, trending, gainersLosers, categories] = await Promise.all([
+  const [{ source, data }, globalData, trending, gainersLosers] = await Promise.all([
     getCoins(env),
     getGlobal(env),
     getTrending(env),
     getTopGainersLosers(env).catch(e => { console.error('[COLLECT] Movers error:', e.message); return null; }),
-    getCategories(env).catch(() => null),
   ]);
   // v6.1.27: F&G rides in the /global response already fetched above.
   const fear = await getFearGreed(env, globalData);
@@ -109,8 +109,9 @@ async function collectMarketData(env) {
   if (env.COINGECKO_API_KEY) {
     const chartCoins = ['bitcoin', 'ethereum', 'solana'];
     await Promise.all(chartCoins.map(async (id) => {
-      changes7d[id] = await getMarketChart(id, 7, env);
-      changes30d[id] = await getMarketChart(id, 30, env);
+      const c = data.find((x) => x.id === id);
+      if (c?.price_change_percentage_7d_in_currency == null) changes7d[id] = await getMarketChart(id, 7, env);
+      if (c?.price_change_percentage_30d_in_currency == null) changes30d[id] = await getMarketChart(id, 30, env);
     }));
   }
 
@@ -127,19 +128,19 @@ async function collectMarketData(env) {
 
   const g = globalData?.data || {};
   const f = fear?.data?.[0] || {};
-  const fv = parseInt(f.value) || 50;
+  const fv = f.value != null && Number.isFinite(parseInt(f.value)) ? parseInt(f.value) : null;
 
   return {
     date: fmt.date(), time: fmt.time(), source, coins: data,
-    totalMarketCap: g.total_market_cap?.usd || 0,
-    totalVolume: g.total_volume?.usd || 0,
-    btcDominance: g.market_cap_percentage?.btc || 0,
-    fearGreed: fv, fearClassification: f.value_classification || 'Neutral',
+    totalMarketCap: g.total_market_cap?.usd ?? null,
+    totalVolume: g.total_volume?.usd ?? null,
+    btcDominance: g.market_cap_percentage?.btc ?? null,
+    fearGreed: fv, fearClassification: f.value_classification || null,
     trending: trending?.coins || [],
-    btcPrice: btc?.current_price || 0, btcChange: btc?.price_change_percentage_24h || 0,
-    ethPrice: eth?.current_price || 0, ethChange: eth?.price_change_percentage_24h || 0,
-    solPrice: sol?.current_price || 0, solChange: sol?.price_change_percentage_24h || 0,
-    changes7d, changes30d, gainersLosers, categories, futures,
+    btcPrice: btc?.current_price ?? null, btcChange: btc?.price_change_percentage_24h ?? null,
+    ethPrice: eth?.current_price ?? null, ethChange: eth?.price_change_percentage_24h ?? null,
+    solPrice: sol?.current_price ?? null, solChange: sol?.price_change_percentage_24h ?? null,
+    changes7d, changes30d, gainersLosers, futures,
   };
 }
 
@@ -158,14 +159,14 @@ async function sendChannelPrice(env, shared = null) {
     // to KV for the AI cycle) and delivered rich-first with the classic
     // HTML post as automatic fallback.
     const s = shared ?? await getFreshState(env);
-    await checkAlerts(env, s.prices);
+    await checkAlerts(env, s.prices).catch((e) => console.error('[ALERTS] failed, snapshot continues:', e.message));
     const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
     const sym = (c) => COINS[c.id]?.symbol || c.id;
     const ctx = {
       btcDominance: s.global.btcDominance ? s.global.btcDominance.toFixed(1) : null,
       fearGreed: s.fearGreed.now,
-      best: sorted.length ? `${sym(sorted[0])} +${(sorted[0].price_change_percentage_24h || 0).toFixed(1)}%` : null,
-      weakest: sorted.length ? `${sym(sorted[sorted.length - 1])} ${(sorted[sorted.length - 1].price_change_percentage_24h || 0).toFixed(1)}%` : null,
+      best: sorted.length ? `${sym(sorted[0])} ${(sorted[0].price_change_percentage_24h || 0) >= 0 ? '+' : ''}${(sorted[0].price_change_percentage_24h || 0).toFixed(1)}%` : null,
+      weakest: sorted.length ? `${sym(sorted[sorted.length - 1])} ${(sorted[sorted.length - 1].price_change_percentage_24h || 0) >= 0 ? '+' : ''}${(sorted[sorted.length - 1].price_change_percentage_24h || 0).toFixed(1)}%` : null,
       btcSpark: s.btcSpark,
       regime: s.regime,
     };
@@ -174,45 +175,50 @@ async function sendChannelPrice(env, shared = null) {
   });
 }
 
-async function sendChannelVolume(env) {
+async function sendChannelVolume(env, shared = null) {
   ensureChannel(env);
   return await dedupSend(env, 'volume', async () => {
-    const { source, data } = await getCoins(env);
+    const { source, data } = shared ? { source: shared.source, data: shared.prices } : await getCoins(env);
     return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildVolume(data, source, await getLang(env)));
   });
 }
 
-async function sendChannelDaily(env) {
+async function sendChannelDaily(env, shared = null) {
   ensureChannel(env);
   return await dedupSend(env, 'daily', async () => {
+    if (shared) {
+      const globalData = { data: { total_market_cap: { usd: shared.global.marketCap }, total_volume: { usd: shared.global.volume24h }, market_cap_percentage: { btc: shared.global.btcDominance } } };
+      const fear = shared.fearGreed.now != null ? { data: [{ value: String(shared.fearGreed.now), value_classification: shared.fearGreed.label || '' }, ...(shared.fearGreed.yday != null ? [{ value: String(shared.fearGreed.yday) }] : [])] } : null;
+      return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildDaily(shared.prices, globalData, await getTrending(env), fear, shared.source, await getLang(env)));
+    }
     const [{ source, data }, globalData, trending] = await Promise.all([
       getCoins(env), getGlobal(env), getTrending(env),
     ]);
-    // v6.1.27: F&G rides in the /global response already fetched above.
     const fear = await getFearGreed(env, globalData);
     return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildDaily(data, globalData, trending, fear, source, await getLang(env)));
   });
 }
 
-async function sendChannelTrending(env, run = makeRunContext('trending')) {
+async function sendChannelTrending(env, run = makeRunContext('trending'), shared = null) {
   ensureChannel(env);
   return await dedupSend(env, 'trending', async () => {
     const trending = await getTrending(env);
-    if (!trending) {
+    if (!trending?.coins?.length) {
       // v6.1.14: same silent-skip trap as Futures — the replay showed the
       // trending job skipping with no trace on a CoinGecko-429 day.
       console.log('[TRENDING] No data, staying silent');
       await notifyAdmin(env, formatAdminReport({ title: 'Trending skipped — no data', run, outcome: 'skipped; no channel post', details: ['source: CoinGecko/CMC returned no trending data'] }));
       return;
     }
-    return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildTrending(trending, await trendingPriceMap(env), await getLang(env)));
+    return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildTrending(trending, await trendingPriceMap(env, shared?.prices), await getLang(env)));
   });
 }
 
-async function sendChannelFng(env) {
+async function sendChannelFng(env, run = makeRunContext('Fear & Greed')) {
   ensureChannel(env);
   return await dedupSend(env, 'fng', async () => {
     const fear = await getFearGreed(env);
+    if (!fear?.data?.[0]) { await notifyAdmin(env, formatAdminReport({ title: 'Fear & Greed skipped — no data', run, outcome: 'skipped; no channel post', details: ['source: CoinGecko/Alternative.me returned no value'] })); return; }
     return await sendMessage(env, env.TELEGRAM_CHANNEL_ID, await buildFng(fear, await getLang(env)));
   });
 }
@@ -226,18 +232,41 @@ async function sendChannelFng(env) {
 async function sendStickerBeforeAnalysis(env, parentRun = makeRunContext('AI analysis')) {
   const run = childRun(parentRun, `${parentRun.job} sticker`);
   try {
-    const status = await sendChannelSticker(env);
-    if (status === 'sent') { console.log('[AI] ✅ Sticker sent before analysis'); return; }
+    const { status, message_id } = await sendChannelStickerDetailed(env);
+    if (status === 'sent') { console.log('[AI] ✅ Sticker sent before analysis'); return message_id; }
     console.log(`[AI] ⚠️ Sticker skipped (${status}) before analysis`);
     // v6.1.20: name the KV state in the notice — a missing ALERTS_KV
     // binding degrades dedup/state too, and the next skip is diagnosable
     // from the PV alone.
     const kvState = env.ALERTS_KV ? '' : ' (KV binding: missing)';
     await notifyAdmin(env, formatAdminReport({ title: 'Sticker skipped before AI analysis', run, outcome: 'partial; sticker skipped, analysis continues', details: [`status: ${status}`, 'check: sticker set / file_id', ...(kvState ? ['KV binding: missing'] : [])] }));
+    return null;
   } catch (e) {
     console.error('[AI] ❌ Sticker before analysis:', e.message);
     await notifyAdmin(env, formatAdminReport({ title: 'Sticker failed before AI analysis', run, outcome: 'partial; sticker skipped, analysis continues', details: [`error: ${e.message}`] }));
   }
+}
+
+async function deleteOrphanSticker(env, messageId, error) {
+  if (messageId && !error?.partial && [400, 403, 429].includes(error?.code)) { // a partial post keeps its sticker
+    try { await tgMethod(env.TELEGRAM_BOT_TOKEN, 'deleteMessage', { chat_id: env.TELEGRAM_CHANNEL_ID, message_id: messageId }); } catch {}
+  }
+}
+
+function bundleValidateDraft(today, yesterday, emotion) {
+  const prices = today.coins.map((c) => ({ ...c,
+    price_change_percentage_7d_in_currency: c.price_change_percentage_7d_in_currency ?? today.changes7d?.[c.id] ?? null,
+    price_change_percentage_30d_in_currency: c.price_change_percentage_30d_in_currency ?? today.changes30d?.[c.id] ?? null }));
+  for (const g of [...(today.gainersLosers?.gainers || []), ...(today.gainersLosers?.losers || [])]) prices.push({ id: g.symbol, ...g });
+  const state = { prices, global: { marketCap: today.totalMarketCap, volume24h: today.totalVolume, btcDominance: today.btcDominance },
+    fearGreed: { now: today.fearGreed, yday: yesterday?.fearGreed ?? null }, derivatives: {}, news: [], macro: null,
+    _extraNumbers: [emotion?.intensity, yesterday?.btcDominance, today.btcDominanceChange, today.fearGreed != null && yesterday?.fearGreed != null ? today.fearGreed - yesterday.fearGreed : null, ...[today.date, yesterday?.date].flatMap((d) => String(d || '').match(/\d+/g) || []),
+      ...Object.values(today.futures || {}).flatMap((f) => [f?.fundingRate, f?.openInterest]),
+      ...(today.trending || []).map((x) => x.item?.market_cap_rank)] };
+  return (text) => {
+    const g = validateGrounded(String(text).replace(/\/100\b/g, ''), state);
+    return { ok: g.ok, truncated: false, errors: g.ok ? [] : [`ungrounded numbers: [${g.bad.slice(0, 5).join(', ')}]`] };
+  };
 }
 
 async function sendChannelAI(env, customPrompt = null, run = makeRunContext(customPrompt ? 'custom AI analysis' : 'bundle AI analysis')) {
@@ -251,7 +280,7 @@ async function sendChannelAI(env, customPrompt = null, run = makeRunContext(cust
 
     const yesterdayMarketCap = yesterday?.totalMarketCap || today.totalMarketCap;
     today.yesterdayMarketCap = yesterdayMarketCap;
-    today.btcDominanceChange = today.btcDominance - (yesterday?.btcDominance || today.btcDominance);
+    today.btcDominanceChange = today.btcDominance != null && yesterday?.btcDominance != null ? today.btcDominance - yesterday.btcDominance : null;
     const emotion = calculateEmotionState(today);
     today.mode = mode;
 
@@ -261,7 +290,7 @@ async function sendChannelAI(env, customPrompt = null, run = makeRunContext(cust
       aiResult = await getAIAnalysis(env, fullPrompt);
     } else {
       const prompt = buildAIPrompt(today, yesterday, mode, scenario, emotion, await getLang(env));
-      aiResult = await getAIAnalysis(env, prompt);
+      aiResult = await getAIAnalysis(env, prompt, { validateDraft: bundleValidateDraft(today, yesterday, emotion) });
     }
 
     if (!aiResult) {
@@ -270,18 +299,14 @@ async function sendChannelAI(env, customPrompt = null, run = makeRunContext(cust
       return;
     }
 
-    if (env.ALERTS_KV) {
-      try {
-        await env.ALERTS_KV.put('last:ai_result', JSON.stringify(aiResult));
-        await env.ALERTS_KV.put('last:today', JSON.stringify(today));
-        await env.ALERTS_KV.put('last:emotion', JSON.stringify(emotion));
-      } catch (e) {}
-    }
-
     const lang = await getLang(env);
-    await sendStickerBeforeAnalysis(env, run);
-    return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichAIAnalysis(aiResult, today, emotion, lang), () => buildAIAnalysis(aiResult, today, emotion, lang), null, lang);
+    await kvPutJSON(env, 'last:ai_payload', { ts: Date.now(), aiResult: { text: aiResult.text, source: aiResult.source }, today, emotion, lang });
+    const stickerId = await sendStickerBeforeAnalysis(env, run);
+    let sent;
+    try { sent = await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichAIAnalysis(aiResult, today, emotion, lang), () => buildAIAnalysis(aiResult, today, emotion, lang), null, lang); }
+    catch (e) { await deleteOrphanSticker(env, stickerId, e); throw e; }
     await storeSnapshot(env, today);
+    return sent;
   });
 }
 
@@ -298,7 +323,7 @@ async function sendChannelFutures(env, run = makeRunContext('futures')) {
       // v6.1.14: a no-data skip used to die in console.log only — Futures
       // missed all 3 bundle ticks on 2026-11-13 with nobody told.
       console.log('[FUTURES] No data, staying silent');
-      await notifyAdmin(env, formatAdminReport({ title: 'Futures skipped — no data', run, outcome: 'skipped; no channel post', details: [`source: Binance futures returned no data for any of ${symbols.length} symbols`, `symbols: ${symbols.join(', ')}`] }));
+      await notifyAdmin(env, formatAdminReport({ title: 'Futures skipped — no data', run, outcome: 'skipped; no channel post', details: [`source: CoinGecko derivatives returned no data for any of ${symbols.length} symbols`, `symbols: ${symbols.join(', ')}`] }));
       return;
     }
     const snap = await getSnapshot(env);
@@ -318,15 +343,8 @@ async function sendChannelMovers(env, run = makeRunContext('top movers')) {
   });
 }
 
-async function sendWithTimeout(fn, env, name, timeoutMs = 35000) {
-  return Promise.race([
-    fn(env),
-    new Promise((_, reject) => setTimeout(() => reject(new Error(`${name} timeout after ${timeoutMs}ms`)), timeoutMs))
-  ]);
-}
-
 async function sendChannelAll(env, ctx, run = makeRunContext('send all')) {
-  await dedupSend(env, 'all_bundle', async () => {
+  return await dedupSend(env, 'all_bundle', async () => {
     // v6.1.19: no opener sticker here anymore — the sticker rides inside
     // sendChannelAI, right before the AI Daily post it belongs to.
     const results = [];
@@ -336,15 +354,16 @@ async function sendChannelAll(env, ctx, run = makeRunContext('send all')) {
       { name: 'Volume', fn: sendChannelVolume },
       { name: 'AI Daily', fn: (e) => sendChannelAI(e, null, childRun(run, 'send all / bundle AI analysis')) },
       { name: 'Trending', fn: (e) => sendChannelTrending(e, childRun(run, 'send all / trending')) },
-      { name: 'F&G', fn: sendChannelFng }, 
+      { name: 'F&G', fn: (e) => sendChannelFng(e, childRun(run, 'send all / Fear & Greed')) },
       { name: 'Futures', fn: (e) => sendChannelFutures(e, childRun(run, 'send all / futures')) },
       { name: 'Movers', fn: (e) => sendChannelMovers(e, childRun(run, 'send all / top movers')) },
     ];
     for (const s of senders) {
       try {
-        const r = await sendWithTimeout(s.fn, env, s.name, 35000);
-        if (r && r.result && r.result.message_id) sent.push(r);
-        results.push(r === DEDUP_SKIPPED ? `⏭️ ${s.name} (dedup)` : `✅ ${s.name}`);
+        const r = await s.fn(env); // no fake race: a timed-out promise would keep posting
+        const outcome = sendOutcome(r);
+        if (outcome === 'sent') sent.push(r);
+        results.push(outcome === 'sent' ? `✅ ${s.name}` : `⏭️ ${s.name} (${outcome})`);
       }
       catch (e) { 
         results.push(`❌ ${s.name}: ${e.message}`); 
@@ -354,13 +373,13 @@ async function sendChannelAll(env, ctx, run = makeRunContext('send all')) {
     const failures = results.filter(r => r.startsWith('❌'));
     if (failures.length) await notifyAdmin(env, formatAdminReport({ title: 'Send all failures', run, outcome: failures.length === results.length ? 'no channel posts' : 'partial; other jobs continued', details: results }));
     if (results.every(r => r.startsWith('❌'))) throw new Error('All sends failed');
-    return sent;
+    return sent.length ? sent : undefined;
   });
 }
 
-async function trendingPriceMap(env) {
+async function trendingPriceMap(env, coins = null) {
   try {
-    const { data } = await getCoins(env);
+    const data = coins || (await getCoins(env)).data;
     const map = {};
     for (const c of data) if (COINS[c.id]) map[COINS[c.id].symbol] = { price: c.current_price, change: c.price_change_percentage_24h };
     return map;
@@ -415,9 +434,16 @@ export function buildFlagshipFailureDetail({ source, text, preview, errors, atte
   ];
 }
 
+async function recordFlagshipRun(env, run, runId, entry) {
+  const runs = (await kvGetJSON(env, 'flagship:runs')) || [];
+  runs.push({ ts: Date.now(), version: VERSION, runId, run: { job: run.job, trigger: run.trigger, cron: run.cron, scheduledTs: run.scheduledTs, startedTs: run.startedTs }, message_id: null, error: null, ...entry });
+  await kvPutJSON(env, 'flagship:runs', runs.slice(-60), 30 * 86400);
+}
+
 async function sendChannelFlagship(env, shared = null, run = makeRunContext('flagship analysis')) {
   ensureChannel(env);
-  return await dedupSend(env, 'flagship', async () => {
+  const runId = `${run.startedTs}-${run.scheduledTs || 'manual'}`;
+  const dedupResult = await dedupSend(env, 'flagship', async () => {
     const s = shared ?? await getFreshState(env);
     const lang = await getLang(env);
     const prompt = buildFlagshipPrompt(s, lang);
@@ -427,7 +453,7 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
     // so the chain stopped and the attempt died on validation). A draft
     // missing its terminal section is truncated, not wrong — completion can
     // repair it; anything else rotates to the next provider.
-    const terminalMarker = lang === 'fa' ? '===INVALIDATION===' : '===PERSIAN===';
+    const terminalMarker = lang === 'fa' ? '===WATCH===' : '===PERSIAN===';
     const validateDraft = (text) => {
       const v = validateFlagship(text, s, lang);
       const truncated = !text.includes(terminalMarker) && !v.errors.some((e) => e.includes('ungrounded') || e.includes('typo'));
@@ -450,7 +476,12 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
     // Per-tick trace: lastAttempt used to be written only on success, so a
     // failure left the Dec 3 21:00 record standing as if it were current.
     await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, stage: 'started', attempt: 1 }, 7 * 86400);
-    let result = await getAIAnalysis(env, prompt, { raw: true, deadline: attempt1Deadline, validateDraft });
+    let result = null, attempt1Error = null, attempt2Error = null, secondDiagnostics = null;
+    try { result = await getAIAnalysis(env, prompt, { raw: true, deadline: attempt1Deadline, validateDraft }); }
+    catch (e) {
+      attempt1Error = e.message;
+      await recordFlagshipRun(env, run, runId, { attempt: 1, outcome: 'attempt1_threw', draftLen: 0, error: e.message, attempts: [{ attempt: 1, calls: getLastAIRunDiagnostics()?.calls || [] }] });
+    }
     let text = result?.text ?? null;
     let v = text ? validateFlagship(text, s, lang) : null;
     // v6.1.26: when the chain returns nothing, the drafts it validated and
@@ -500,8 +531,10 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
           // notice; fall through to the failure branch below, which records
           // lastRejected (attempt 2) and notifies the admin.
           console.error('[FLAGSHIP] retry threw:', e.message);
+          attempt2Error = e.message;
           result = null;
         }
+        secondDiagnostics = getLastAIRunDiagnostics();
         text = result?.text ?? null;
         v = text ? validateFlagship(text, s, lang) : null;
         if (!text) {
@@ -510,6 +543,7 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
         }
       }
     }
+    const attemptCalls = [{ attempt: 1, calls: firstDiagnostics?.calls || [], error: attempt1Error }, ...(attempt === 2 ? [{ attempt: 2, calls: secondDiagnostics?.calls || [], error: attempt2Error }] : [])];
     if (!v?.ok) {
       const reasons = getLastAIFailureReasons();
       const errors = v?.errors?.length ? v.errors : firstErrors;
@@ -523,19 +557,30 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
       // whether the model stopped early (truncated) or skipped the sections.
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text || null, reasons: attempt === 2 ? [...firstReasons, ...reasons] : firstReasons, attempt }, 7 * 86400);
       await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, attempt, errors }, 7 * 86400);
+      await recordFlagshipRun(env, run, runId, { attempt, outcome: 'validation_failed', source: result?.source || firstSource || null, draftLen: text?.length || 0, errors, error: attempt2Error || attempt1Error || null, attempts: attemptCalls });
       await notifyAdmin(env, formatAdminReport({ title: 'Flagship analysis failed validation', run, outcome: 'no channel post', details: [`attempts: ${attempt}; shared budget: 120.0s`, ...detail] }));
       return;
     }
     // v6.1.23: durable pre-send trace — if sendRich throws, the loud
     // dispatch catch notifies, and this record shows validation had passed.
-    await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: true, source: result?.source || firstSource || null, draftLen: text?.length || 0, attempt }, 7 * 86400);
-    await sendStickerBeforeAnalysis(env, run);
-    const sent = await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichFlagship(s, v.parsed, lang), () => buildFlagshipClassic(s, v.parsed, lang), null, lang);
+    await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: true, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text, attempt }, 7 * 86400);
+    await recordFlagshipRun(env, run, runId, { attempt, outcome: 'validated', source: result?.source || firstSource || null, winningCall: result?.winningCall || null, draftLen: text?.length || 0, draft: text, attempts: attemptCalls });
+    const stickerId = await sendStickerBeforeAnalysis(env, run);
+    let sent;
+    try { sent = await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichFlagship(s, v.parsed, lang), () => buildFlagshipClassic(s, v.parsed, lang), null, lang); }
+    catch (e) {
+      await deleteOrphanSticker(env, stickerId, e);
+      await recordFlagshipRun(env, run, runId, { attempt, outcome: e.partial ? 'send_partial' : 'send_failed', source: result?.source || firstSource || null, winningCall: result?.winningCall || null, draftLen: text?.length || 0, draft: text, error: e.message, errorCode: e.code ?? null, message_id: e._messages?.at(-1)?.result?.message_id ?? null, message_ids: (e._messages || []).map((m) => m?.result?.message_id ?? null), attempts: attemptCalls });
+      throw e;
+    }
+    await recordFlagshipRun(env, run, runId, { attempt, outcome: 'sent', source: result?.source || firstSource || null, winningCall: result?.winningCall || null, draftLen: text?.length || 0, message_id: sent?.result?.message_id ?? null, format: sent?._format || null, attempts: attemptCalls });
     const recs = (await kvGetJSON(env, 'scen:records')) || [];
     recs.push({ ts: Date.now(), btc: s.prices.find((c) => c.id === 'bitcoin')?.current_price || 0, scenarios: v.parsed.scenarios.map(({ kind, lean, level, side }) => ({ kind, lean, level, side })) });
     await kvPutJSON(env, 'scen:records', recs.slice(-40));
     return sent;
   });
+  if (dedupResult === DEDUP_SKIPPED) await recordFlagshipRun(env, run, runId, { attempt: 0, outcome: 'dedup_skipped', draftLen: 0, attempts: [] });
+  return dedupResult;
 }
 
 function evaluateScorecard(records, path) {
@@ -572,14 +617,14 @@ async function sendChannelWeekly(env, shared = null) {
         states.sort((a, b) => a.ts - b.ts);
         path = states.map((st) => ({ ts: st.ts, btc: st.prices?.find((c) => c.id === 'bitcoin')?.current_price || 0 })).filter((p) => p.btc > 0);
         const byDay = {};
-        for (const st of states) { const day = new Date(st.ts).toLocaleDateString('en-GB', { timeZone: 'Asia/Tehran', weekday: 'short' }); if (!byDay[day] && st.regime) byDay[day] = st.regime; }
+        for (const st of states) { const date = new Date(st.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }); if (!byDay[date] && st.regime) byDay[date] = { day: new Date(st.ts).toLocaleDateString('en-GB', { timeZone: 'Asia/Tehran', weekday: 'short' }), regime: st.regime }; }
         const lang0 = await getLang(env);
-        regimePath = Object.entries(byDay).map(([d, r]) => `${d} ${regimeName(r.label, lang0)} ${r.score}`).join(' → ');
+        regimePath = Object.entries(byDay).sort(([a], [b]) => a.localeCompare(b)).slice(-7).map(([, x]) => `${x.day} ${regimeName(x.regime.label, lang0)} ${x.regime.score}`).join(' → ');
       }
     } catch (e) { console.error('[WEEKLY] history read fail:', e.message); }
     const now = Date.now();
     path.push({ ts: now, btc: s.prices.find((c) => c.id === 'bitcoin')?.current_price || 0 });
-    const recs = ((await kvGetJSON(env, 'scen:records')) || []).filter((r) => now - r.ts <= 7 * 86400000);
+    const recs = ((await kvGetJSON(env, 'scen:records')) || []).filter((r) => now - r.ts >= 86400000 && now - r.ts <= 7 * 86400000); // only mature calls
     const week = { regimePath, scorecard: evaluateScorecard(recs, path) };
     const lang = await getLang(env);
     return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichWeekly(s, week, lang), () => buildWeeklyClassic(s, week, lang), null, lang);
@@ -597,11 +642,11 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
   // ~1.5-2ms of parse per tick. Only fetch when no shared state was given
   // (e.g. the manual /admin watch trigger).
   const macro = shared ? shared.macro : await getMacroEvents().catch(() => null);
-  if (!macro) return;
   const now = Date.now();
   const markers = (await kvGetJSON(env, 'watch:markers')) || { watched: [], flashed: [], spikeDay: '' };
-  let dirty = false;
-  const events = [...(macro.today || []), ...(macro.ahead || [])].filter((e) => /high/i.test(e.impact || ''));
+  const saveMarkers = () => kvPutJSON(env, 'watch:markers', { watched: markers.watched.slice(-30), flashed: markers.flashed.slice(-30), spikeDay: markers.spikeDay });
+  const pollOrNotify = async (label, question, options) => { try { await sendPoll(env, env.TELEGRAM_CHANNEL_ID, question, options); } catch (e) { await notifyAdmin(env, formatAdminReport({ title: 'Poll failed', run: childRun(run, label), outcome: 'partial; channel post sent, poll missing', details: [`error: ${e.message}`] })); } };
+  const events = [...(macro?.today || []), ...(macro?.ahead || [])].filter((e) => /high/i.test(e.impact || ''));
   const seen = new Set();
   for (const e of events) {
     const key = macroKey(e);
@@ -609,11 +654,11 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
     seen.add(key);
     if (e.ts > now && e.ts - now <= 75 * 60000 && !markers.watched.includes(key)) {
       await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichMacroWatch(e, lang), () => `👀 <b>${T.watchTitle} — ${esc(e.title)}</b>\n${T.forecast} ${esc(e.forecast || '—')} · ${T.previous} ${esc(e.previous || '—')}\n\n${footerClassic(lang)}`, null, lang);
-      await sendPoll(env, env.TELEGRAM_CHANNEL_ID, lang === 'fa'
+      markers.watched.push(key); await saveMarkers();
+      await pollOrNotify(`macro poll: ${e.title}`, lang === 'fa'
         ? `📊 ${e.title} (${e.country}) ساعت ${tehranTime(e.ts)} تهران منتشر می‌شود — بالاتر از انتظار یا پایین‌تر؟`
         : `📊 ${e.title} (${e.country}) prints at ${tehranTime(e.ts)} Tehran — beat or miss?`,
-        lang === 'fa' ? ['بالاتر از انتظار 📈', 'مطابق انتظار ⚖️', 'پایین‌تر از انتظار 📉'] : ['Beat expectations 📈', 'In line ⚖️', 'Miss expectations 📉']).catch(() => {});
-      markers.watched.push(key); dirty = true;
+        lang === 'fa' ? ['بالاتر از انتظار 📈', 'مطابق انتظار ⚖️', 'پایین‌تر از انتظار 📉'] : ['Beat expectations 📈', 'In line ⚖️', 'Miss expectations 📉']);
     }
     if (e.actual && e.ts <= now && now - e.ts <= 3 * 3600000 && !markers.flashed.includes(key)) {
       const s = shared ?? await getFreshState(env);
@@ -633,12 +678,12 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
           : `${e.title} printed at ${e.actual} versus ${e.forecast || '—'} expected (previous ${e.previous || '—'}). Bitcoin trades at $${fmt.price(btc.current_price)} (${fmt.pct(btc.price_change_percentage_24h)} on the day) as the market digests the release.`;
       }
       await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichEventFlash(s, e, aiText, lang), () => buildFlashClassic(s, e, aiText, lang), null, lang);
-      markers.flashed.push(key); dirty = true;
+      markers.flashed.push(key); await saveMarkers();
     }
   }
   const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
   if (markers.spikeDay !== todayStr) {
-    const s = await getMarketState(env);
+    const s = shared ?? await getMarketState(env);
     const btc = s?.prices?.find((c) => c.id === 'bitcoin');
     if (s && btc && Math.abs(btc.price_change_percentage_24h || 0) >= 5) {
       const up = btc.price_change_percentage_24h > 0;
@@ -646,20 +691,20 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
       await sendMessage(env, env.TELEGRAM_CHANNEL_ID, lang === 'fa'
         ? `🎯 <b>حرکت تند:</b> بیت‌کوین در ۲۴ ساعت ${fmt.pct(btc.price_change_percentage_24h)} ${up ? 'جهش' : 'ریزش'} کرده و به $${fmt.price(btc.current_price)} رسیده. یک سؤال برای کانال 👇`
         : `🎯 <b>Sharp move:</b> BTC has ${dir} ${fmt.pct(btc.price_change_percentage_24h)} in 24h to $${fmt.price(btc.current_price)}. One question for the channel 👇`);
-      await sendPoll(env, env.TELEGRAM_CHANNEL_ID, lang === 'fa'
+      markers.spikeDay = todayStr; await saveMarkers();
+      await pollOrNotify('spike poll', lang === 'fa'
         ? `بیت‌کوین ${fmt.pct(btc.price_change_percentage_24h)} در ۲۴ ساعت — این حرکت چیه؟`
         : `BTC ${fmt.pct(btc.price_change_percentage_24h)} in 24h — what is this move?`,
-        lang === 'fa' ? ['شروع یک روند واقعی 🚀', 'تله است — برگشت در راهه 🪤', 'نویزه — رنج ادامه داره ⚖️'] : ['The start of a real trend 🚀', 'A trap — reversal coming 🪤', 'Noise — range continues ⚖️']).catch(() => {});
-      markers.spikeDay = todayStr; dirty = true;
+        lang === 'fa' ? ['شروع یک روند واقعی 🚀', 'تله است — برگشت در راهه 🪤', 'نویزه — رنج ادامه داره ⚖️'] : ['The start of a real trend 🚀', 'A trap — reversal coming 🪤', 'Noise — range continues ⚖️']);
     }
   }
-  if (dirty) await kvPutJSON(env, 'watch:markers', { watched: markers.watched.slice(-30), flashed: markers.flashed.slice(-30), spikeDay: markers.spikeDay });
 }
 
-async function sendChannelMacroCalendar(env, shared = null) {
+async function sendChannelMacroCalendar(env, shared = null, run = makeRunContext('macro calendar')) {
   ensureChannel(env);
   return await dedupSend(env, 'macro', async () => {
     const s = shared ?? await getFreshState(env);
+    if (!s.macro) { await notifyAdmin(env, formatAdminReport({ title: 'Macro calendar skipped — no data', run, outcome: 'skipped; no channel post', details: ['source: ForexFactory calendar unavailable; event flash stays dormant without actuals'] })); return; }
     const lang = await getLang(env);
     const ds = dateStr(lang);
     return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichMacroCalendar(s, ds, lang), () => buildMacroCalendarClassic(s, ds, lang), null, lang);

@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-//  TRADEAGENT IV HYBRID v6.1.33 — precise admin error reports; Gemini-first retries and repair
+//  TRADEAGENT IV HYBRID v6.1.34 — completion fixes: fresh news, structured AI runs, truthful delivery
 // ═══════════════════════════════════════════════════════════════
 // Worker entry: cron + HTTP router (webhook, /admin, /debug).
 import { VERSION, CRON_PRICE, CRON_BUNDLE, CRON_MOVERS, COINS, TIER_1, TIER_2, TIER_3 } from './config.js';
@@ -7,10 +7,12 @@ import { checkSecret, esc } from './utils.js';
 import { getCoins, getCoinsCG, getCoinsCMC, getCoinsBinance, getBinanceFutures, getFearGreed, getTopGainersLosers } from './data.js';
 import { testGeminiConnection } from './ai.js';
 import { tgMethod, getStickerFileId, sendChannelSticker, copyToAdmin } from './telegram.js';
-import { getConfig } from './store.js';
+import { getConfig, sendOutcome } from './store.js';
 import { checkAlerts, sendChannelPrice, sendChannelVolume, sendChannelDaily, sendChannelAI, sendChannelTrending, sendChannelFng, sendChannelFutures, sendChannelMovers, sendChannelAll, sendChannelMorningBrief, sendChannelFlagship, sendChannelWeekly, sendChannelMacroCalendar, checkMacroEvents, getFreshState, tehranParts, cronDispatch, normalizeTickTs, notifyAdmin } from './senders.js';
 import { processWebhook } from './bot.js';
 import { makeRunContext, formatAdminReport } from './reports.js';
+
+const failOutcome = (e, fallback) => e?.partial ? 'partial channel post; check the channel before retrying' : fallback;
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 23. CRON HANDLER — Sticker FIRST in bundle
@@ -44,11 +46,11 @@ async function handleCron(event, env) {
       // flagship/brief/macro while the price post survived (2026-11-11/12).
       activeRun = scheduledRun('price snapshot', cronStartedTs);
       const s = await getFreshState(env);
-      await sendChannelPrice(env, s);
+      await sendChannelPrice(env, s).catch(async (e) => { console.error('[CRON] Price:', e.message); await notifyAdmin(env, formatAdminReport({ title: '[CRON] price snapshot failed', run: activeRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
       // v6 products ride this pattern, dispatched by Tehran clock.
       const watcherRun = scheduledRun('macro watcher');
       await checkMacroEvents(env, s, watcherRun).catch(async (e) => { console.error('[CRON] Watcher:', e.message); await notifyAdmin(env, formatAdminReport({ title: 'Macro watcher failed', run: watcherRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
-      const dispatch = { macro: () => sendChannelMacroCalendar(env, s), brief: () => sendChannelMorningBrief(env, s), flagship: (run) => sendChannelFlagship(env, s, run), weekly: () => sendChannelWeekly(env, s), trending: (run) => sendChannelTrending(env, run), volume: () => sendChannelVolume(env), daily: () => sendChannelDaily(env) };
+      const dispatch = { macro: (run) => sendChannelMacroCalendar(env, s, run), brief: () => sendChannelMorningBrief(env, s), flagship: (run) => sendChannelFlagship(env, s, run), weekly: () => sendChannelWeekly(env, s), trending: (run) => sendChannelTrending(env, run, s), volume: () => sendChannelVolume(env, s), daily: () => sendChannelDaily(env, s) };
       console.log(`[CRON] Dispatch tick ${tehranParts(tickTs).hm} (wall ${tehranParts().hm})`);
       for (const job of cronDispatch(tehranParts(tickTs))) {
         const run = scheduledRun(job === 'flagship' ? 'flagship analysis' : job);
@@ -58,7 +60,7 @@ async function handleCron(event, env) {
           // only — no post, no PV notice (flagship 21:00, 2026-11-12).
           // Make it loud: the admin hears about every dispatch failure.
           console.error(`[CRON] ❌ ${job}:`, e.message);
-          await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${job} failed`, run, outcome: 'no channel post for this job', details: [`error: ${e.message}`] }));
+          await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${job} failed`, run, outcome: failOutcome(e, 'no channel post for this job'), details: [`error: ${e.message}`] }));
         }
       }
     }
@@ -69,7 +71,7 @@ async function handleCron(event, env) {
       // failed or dedup-skipped AI never leaves an orphan sticker).
       const tasks = [
         { name: 'AI', job: 'bundle AI analysis', fn: (run) => sendChannelAI(env, null, run), delay: 0 },
-        { name: 'F&G', job: 'bundle Fear & Greed', fn: () => sendChannelFng(env), delay: 5000 },
+        { name: 'F&G', job: 'bundle Fear & Greed', fn: (run) => sendChannelFng(env, run), delay: 5000 },
         { name: 'Futures', job: 'bundle futures', fn: (run) => sendChannelFutures(env, run), delay: 10000 },
       ];
       for (const task of tasks) {
@@ -80,7 +82,7 @@ async function handleCron(event, env) {
           console.log(`[CRON] ✅ ${task.name}`);
         } catch (e) {
           console.error(`[CRON] ❌ ${task.name}: ${e.message}`);
-          await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${task.job} failed`, run, outcome: 'no channel post for this job; bundle continues', details: [`error: ${e.message}`] }));
+          await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${task.job} failed`, run, outcome: failOutcome(e, 'no channel post for this job; bundle continues'), details: [`error: ${e.message}`] }));
         }
       }
     }
@@ -97,7 +99,7 @@ async function handleCron(event, env) {
     // A throw before dispatch (e.g. getFreshState failing on all price
     // APIs) used to die in console.error only — no post, no PV notice.
     console.error(`[CRON ERROR] ${cron}: ${err.message}`);
-    await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${activeRun.job} failed`, run: activeRun, outcome: 'no channel post for this job', details: [`error: ${err.message}`] }));
+    await notifyAdmin(env, formatAdminReport({ title: `[CRON] ${activeRun.job} failed`, run: activeRun, outcome: failOutcome(err, 'no channel post for this job'), details: [`error: ${err.message}`] }));
   }
 }
 
@@ -136,7 +138,7 @@ async function routeAdmin(request, env, ctx) {
     if (type === 'daily') sent = await sendChannelDaily(env);
     if (type === 'ai') sent = await sendChannelAI(env, null, run);
     if (type === 'trending') sent = await sendChannelTrending(env, run);
-    if (type === 'fng') sent = await sendChannelFng(env);
+    if (type === 'fng') sent = await sendChannelFng(env, run);
     if (type === 'futures') sent = await sendChannelFutures(env, run);
     if (type === 'movers') sent = await sendChannelMovers(env, run);
     if (type === 'all') sent = await sendChannelAll(env, ctx, run);
@@ -144,7 +146,7 @@ async function routeAdmin(request, env, ctx) {
       const { data } = await getCoins(env);
       await checkAlerts(env, data);
     }
-    if (type === 'macro') sent = await sendChannelMacroCalendar(env);
+    if (type === 'macro') sent = await sendChannelMacroCalendar(env, null, run);
     if (type === 'brief') sent = await sendChannelMorningBrief(env);
     if (type === 'flagship') sent = await sendChannelFlagship(env, null, run);
     if (type === 'weekly') sent = await sendChannelWeekly(env);
@@ -154,9 +156,11 @@ async function routeAdmin(request, env, ctx) {
       if (status !== 'sent') return new Response(formatAdminReport({ title: 'Sticker skipped', run, outcome: 'skipped; no channel sticker', details: [`status: ${status}`] }), { status: 500 });
     }
     await copyToAdmin(env, sent);
-    return new Response('✅ Sent!', { status: 200 });
+    if (['alert', 'watch', 'sticker'].includes(type)) return new Response('✅ Done!', { status: 200 });
+    const outcome = sendOutcome(sent);
+    return new Response({ sent: '✅ Sent!', dedup: '⏭️ Dedup — no new post.', 'no post': '⚠️ No post was sent.', unknown: '❔ Unknown delivery outcome — check the channel before retrying.' }[outcome], { status: 200 });
   } catch (e) {
-    return new Response(formatAdminReport({ title: `Manual ${type} failed`, run, outcome: 'no channel post for this job', details: [`error: ${e.message}`] }), { status: 500 });
+    return new Response(formatAdminReport({ title: `Manual ${type} failed`, run, outcome: failOutcome(e, 'no channel post for this job'), details: [`error: ${e.message}`] }), { status: 500 });
   }
 }
 

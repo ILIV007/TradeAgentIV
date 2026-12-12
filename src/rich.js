@@ -5,7 +5,7 @@
 // footer. Delivery (telegram.js sendRich) falls back to the classic HTML
 // post if Telegram rejects the rich payload.
 import { COINS } from './config.js';
-import { esc, fmt, getShortModelName } from './utils.js';
+import { esc, safeAIHtml, fmt, getShortModelName } from './utils.js';
 import { L, footerRich, regimeName } from './i18n.js';
 
 const pct = (v) => (v == null || isNaN(v) ? '—' : v > 0 ? `🟢 +${Number(v).toFixed(1)}%` : v < 0 ? `🔴 ${Number(v).toFixed(1)}%` : '⚪ 0.0%');
@@ -98,12 +98,7 @@ import { sparkLevels } from './state.js';
 const tehranTime = (ts) => new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit' });
 const tehranDay = (ts) => new Date(ts).toLocaleDateString('en-GB', { timeZone: 'Asia/Tehran', weekday: 'short', day: 'numeric', month: 'short' });
 const paras = (text) => String(text || '').split(/\n+/).filter(Boolean).map((l) => `<p>${esc(l.trim())}</p>`).join('');
-const regimeLine = (s, lang = 'en') => { const t = L(lang); return `${t.regime} ${regimeName(s.regime.label, lang)} ${s.regime.score} · ${t.fearGreed} ${s.fearGreed.now ?? '—'} · ${t.dominance} ${s.global.btcDominance ? Number(s.global.btcDominance).toFixed(1) : '—'}%`; };
-
-function chartFigure(s) {
-  const chart = chartUrl(s?.btcSpark);
-  return chart ? `<figure><img src="${chart.replace(/&/g, '&amp;')}"/><figcaption>${t.chartCaption}</figcaption></figure>` : '';
-}
+const regimeLine = (s, lang = 'en') => { const t = L(lang); return `${t.regime} ${regimeName(s.regime.label, lang)} ${s.regime.score} · ${t.fearGreed} ${s.fearGreed.now ?? '—'} · ${t.dominance} ${s.global.btcDominance != null ? `${Number(s.global.btcDominance).toFixed(1)}%` : '—'}`; };
 
 function buildRichMorningBrief(s, dateStr, lang = 'en') {
   const t = L(lang);
@@ -119,7 +114,8 @@ function buildRichMorningBrief(s, dateStr, lang = 'en') {
   if (movers.length) h += `<table bordered striped compact><caption>${t.briefMoversCap}</caption><tr><th>${t.coin}</th><th>${t.price}</th><th>24h</th><th>7d</th></tr>${movers.map(coinRow).join('')}</table>`;
   h += `<p><i>${t.breadth}: ${green}/${s.prices.length} ${t.breadthTail}</i></p>`;
   if (lv) h += `<table bordered striped compact><caption>${t.levelsCap}</caption><tr><th></th><th>${t.high}</th><th>${t.low}</th></tr><tr><td>24h</td><td>$${fmt.price(lv.h24)}</td><td>$${fmt.price(lv.l24)}</td></tr><tr><td>7d</td><td>$${fmt.price(lv.h7)}</td><td>$${fmt.price(lv.l7)}</td></tr></table>`;
-  h += `<table bordered striped compact><caption>${t.totalsCap}</caption><tr><td>${t.totalCap}</td><td><b>${fmt.cap(s.global.marketCap)}</b></td></tr><tr><td>${t.vol24}</td><td><b>${fmt.vol(s.global.volume24h)}</b></td></tr></table>`;
+  const totals = [[t.totalCap, s.global.marketCap != null && fmt.cap(s.global.marketCap)], [t.vol24, s.global.volume24h != null && fmt.vol(s.global.volume24h)]].filter((r) => r[1]);
+  if (totals.length) h += `<table bordered striped compact><caption>${t.totalsCap}</caption>${totals.map((r) => `<tr><td>${r[0]}</td><td><b>${r[1]}</b></td></tr>`).join('')}</table>`;
   if (s.news?.length) h += `<p><i>${t.headline}: ${esc(s.news[0].title)}</i></p>`;
   return h + footerRich(lang);
 }
@@ -133,11 +129,11 @@ function buildRichFlagship(s, p, lang = 'en') {
     [t.numBtcPrice, `$${fmt.price(btc.current_price)}`],
     [t.numBtcCh, `${pct(btc.price_change_percentage_24h)} / ${pct(btc.price_change_percentage_7d_in_currency)}`],
     ...(lv ? [[t.numRange24, `$${fmt.price(lv.l24)} – $${fmt.price(lv.h24)}`], [t.numRange7, `$${fmt.price(lv.l7)} – $${fmt.price(lv.h7)}`]] : []),
-    [t.numFunding, d.fundingBtc != null ? `${Number(d.fundingBtc).toFixed(3)}%` : '—'],
+    [t.numFunding, d.fundingBtc != null ? `${d.fundingBtc >= 0 ? '+' : ''}${Number(d.fundingBtc).toFixed(3)}%` : '—'],
     [t.numOi, d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'], // fmt.vol already carries the $ (v6.1.30: was '$$5.39B')
     [d.dvolKind === 'RV7d' ? t.numRv : t.numDvol, d.dvol != null ? Number(d.dvol).toFixed(1) : '—'],
     [t.numFng, `${s.fearGreed.now ?? '—'}${s.fearGreed.yday != null ? ` (${t.was} ${s.fearGreed.yday})` : ''}`],
-    [t.numDom, `${Number(s.global.btcDominance || 0).toFixed(1)}%`],
+    [t.numDom, s.global.btcDominance != null ? `${Number(s.global.btcDominance).toFixed(1)}%` : '—'],
     [t.numStables, s.defi?.stableDelta7dPct != null ? `${s.defi.stableDelta7dPct >= 0 ? '+' : ''}${s.defi.stableDelta7dPct.toFixed(2)}%` : '—'],
   ];
   let h = `<h2>🧠 ${t.analysis}</h2>`;
@@ -154,7 +150,7 @@ function buildRichFlagship(s, p, lang = 'en') {
   }
   h += `<p><i>👀 ${t.watch}: ${esc(p.watch)}</i></p>`;
   h += `<p><i>${t.invalidation}: ${esc(p.invalidation)}</i></p>`;
-  if (lang !== 'fa' && p.persian) h += `<blockquote expandable>🇮🇷 <b>جمع‌بندی فارسی</b><br/>${esc(p.persian).replace(/(حکم|سطوح|سناریو|مراقبت):/g, '<b>$1:</b>').replace(/\n/g, '<br/>')}</blockquote>`;
+  if (lang !== 'fa' && p.persian) h += `<blockquote expandable>🇮🇷 <b>جمع‌بندی فارسی</b><br/>${esc(String(p.persian).replace(/[يى]/g, 'ی').replace(/ك/g, 'ک')).replace(/(حکم|سطوح|سناریو|مراقبت)[:：]/g, '<b>$1:</b>').replace(/\n/g, '<br/>')}</blockquote>`;
   h += `<p><i>${t.disclaimer}</i></p>`;
   return h + footerRich(lang);
 }
@@ -180,7 +176,7 @@ function buildRichMacroWatch(event, lang = 'en') {
 
 function buildRichWeekly(s, week, lang = 'en') {
   const t = L(lang);
-  const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_7d_in_currency || 0) - (a.price_change_percentage_7d_in_currency || 0));
+  const sorted = s.prices.filter((c) => c.price_change_percentage_7d_in_currency != null).sort((a, b) => b.price_change_percentage_7d_in_currency - a.price_change_percentage_7d_in_currency);
   const glance = [s.prices.find((c) => c.id === 'bitcoin'), s.prices.find((c) => c.id === 'ethereum'), s.prices.find((c) => c.id === 'solana'), sorted[0], sorted[sorted.length - 1]].filter(Boolean);
   const row = (c) => `<tr><td><b>${esc(COINS[c.id]?.symbol || c.id)}</b></td><td>$${fmt.price(c.current_price)}</td><td>${pct(c.price_change_percentage_7d_in_currency)}</td></tr>`;
   const chart = moversChartUrl(sorted.slice(0, 5), sorted.slice(-5).reverse(), '7d');
@@ -189,7 +185,7 @@ function buildRichWeekly(s, week, lang = 'en') {
   h += `<p><i>${regimeLine(s, lang)}</i></p>`;
   if (week.regimePath) h += `<p><i>${t.regimePath}: ${esc(week.regimePath)}</i></p>`;
   h += `<table bordered striped compact><caption>${t.glanceCap}</caption><tr><th>${t.coin}</th><th>${t.price}</th><th>7d</th></tr>${glance.map(row).join('')}</table>`;
-  h += `<details><summary>${t.allCoins} ${s.prices.length} ${t.allCoinsTail}</summary><table bordered striped compact><tr><th>${t.coin}</th><th>${t.price}</th><th>7d</th></tr>${sorted.map(row).join('')}</table></details>`;
+  h += `<details><summary>${t.allCoins} ${sorted.length} ${t.allCoinsTail}</summary><table bordered striped compact><tr><th>${t.coin}</th><th>${t.price}</th><th>7d</th></tr>${sorted.map(row).join('')}</table></details>`;
   const sc = week.scorecard;
   if (sc && sc.posts > 0) {
     h += `<table bordered striped compact><caption>${t.scorecardCap}</caption><tr><th>${t.scCase}</th><th>${t.scTrig}</th><th>${t.scFollow}</th></tr><tr><td>⚪ ${t.caseBase}</td><td>${sc.baseFired}/${sc.posts}</td><td>—</td></tr><tr><td>🟢 ${t.caseBull}</td><td>${sc.bullFired}</td><td>${sc.bullHit} ${t.scHeld}</td></tr><tr><td>🔴 ${t.caseBear}</td><td>${sc.bearFired}</td><td>${sc.bearHit} ${t.scHeld}</td></tr></table>`;
@@ -270,7 +266,7 @@ function buildRichMacroCalendar(s, dateStr, lang = 'en') {
 function buildRichAIAnalysis(aiResult, today, emotion, lang = 'en') {
   const T = L(lang);
   const t = today, emo = emotion || { state: 'NEUTRAL', intensity: 50, emoji: '😐', color: '⚪' };
-  let englishText = aiResult.text || '';
+  let englishText = safeAIHtml(aiResult.text || '');
   let persianText = '';
   const SEP = '---PERSIAN---';
   const si = englishText.indexOf(SEP);
@@ -289,18 +285,17 @@ function buildRichAIAnalysis(aiResult, today, emotion, lang = 'en') {
   }
   if (persianText && lang !== 'fa') {
     const pl = persianText.replace(/([^\n])\s*•\s*/g, '$1\n• ').replace(/\s*(⚠️ This analysis)/g, '\n$1');
-    h += `<h3>📋 خلاصه بازار</h3><blockquote expandable>${esc(pl).replace(/\n/g, '<br/>')}</blockquote>`;
+    h += `<h3>📋 خلاصه بازار</h3><blockquote expandable>${pl.replace(/\n/g, '<br/>')}</blockquote>`; // already safeAIHtml-escaped above; esc again double-escaped it
   }
   h += `<table bordered striped compact><caption>${T.keyMetrics}</caption><tr><th>${T.coin}</th><th>${T.price}</th><th>24h</th></tr>` +
     [['BTC', t.btcPrice, t.btcChange], ['ETH', t.ethPrice, t.ethChange], ['SOL', t.solPrice, t.solChange]]
       .map(([s2, p, c2]) => `<tr><td>${s2}</td><td>$${fmt.price(p)}</td><td>${fmt.change(c2)}</td></tr>`).join('') + `</table>`;
-  h += `<p>🌍 ${T.global}: ${T.cap} ${fmt.cap(t.totalMarketCap)} · ${T.vol} ${fmt.vol(t.totalVolume)} · ₿ ${T.dominance}: ${Number(t.btcDominance || 0).toFixed(1)}% · 🧠 ${T.fearGreed}: ${t.fearGreed}/100</p>`;
+  h += `<p>🌍 ${T.global}: ${T.cap} ${fmt.cap(t.totalMarketCap)} · ${T.vol} ${fmt.vol(t.totalVolume)} · ₿ ${T.dominance}: ${t.btcDominance != null ? `${Number(t.btcDominance).toFixed(1)}%` : '—'} · 🧠 ${T.fearGreed}: ${t.fearGreed != null ? `${t.fearGreed}/100` : '—'}</p>`;
   if (t.futures?.BTCUSDT) {
     const f = t.futures.BTCUSDT;
     const parts = [];
-    if (f.fundingRate != null) parts.push(`${T.funding}: ${f.fundingRate.toFixed(4)}%`);
+    if (f.fundingRate != null) parts.push(`${T.funding}: ${f.fundingRate >= 0 ? '+' : ''}${f.fundingRate.toFixed(3)}%`);
     if (f.openInterest != null) parts.push(`OI: ${fmt.vol(f.openInterest)}`);
-    if (f.longShortRatio != null) parts.push(`L/S: ${f.longShortRatio.toFixed(2)}`);
     if (parts.length) h += `<p><b>⚡ ${T.futuresPulse}</b> — ${parts.join(' · ')}</p>`;
   }
   h += footerRich(lang);

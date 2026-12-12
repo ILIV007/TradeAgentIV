@@ -10,10 +10,10 @@ import { kvGetJSON, kvPutJSON } from './store.js';
 function calculateEmotionState(data) {
   const btc = data.btcChange || 0;
   const eth = data.ethChange || 0;
-  const fng = data.fearGreed || 50;
+  const fng = data.fearGreed ?? null;
   const dom = data.btcDominanceChange || 0;
   
-  let score = btc * 2.5 + eth * 1.5 + (fng - 50) * 1.2 + dom * 2;
+  let score = btc * 2.5 + eth * 1.5 + (fng == null ? 0 : (fng - 50) * 1.2) + dom * 2;
   
   let state, intensity;
   if (score <= -60) { state = 'PANIC'; intensity = Math.min(100, Math.abs(score)); }
@@ -71,12 +71,12 @@ function normalizeCMC(data) {
     if (!id) continue;
     const q = coin.quote?.USD || {};
     result.push({
-      id, current_price: q.price || 0,
-      price_change_percentage_24h: q.percent_change_24h || 0,
-      price_change_percentage_7d_in_currency: q.percent_change_7d || 0,
-      price_change_percentage_30d_in_currency: q.percent_change_30d || 0,
-      total_volume: q.volume_24h || 0,
-      market_cap: q.market_cap || 0,
+      id, current_price: q.price ?? null,
+      price_change_percentage_24h: q.percent_change_24h ?? null,
+      price_change_percentage_7d_in_currency: q.percent_change_7d ?? null,
+      price_change_percentage_30d_in_currency: q.percent_change_30d ?? null,
+      total_volume: q.volume_24h ?? null,
+      market_cap: q.market_cap ?? null,
     });
   }
   return result;
@@ -89,10 +89,10 @@ function normalizeBinance(data) {
     return {
       id, current_price: price,
       price_change_percentage_24h: parseFloat(b.priceChangePercent),
-      price_change_percentage_7d_in_currency: 0,
-      price_change_percentage_30d_in_currency: 0,
+      price_change_percentage_7d_in_currency: null,
+      price_change_percentage_30d_in_currency: null,
       total_volume: parseFloat(b.volume) * price,
-      market_cap: 0,
+      market_cap: null,
     };
   });
 }
@@ -123,21 +123,28 @@ function missingCoinIds(data) {
 }
 
 function checkedCoins(source, data) {
-  const missing = missingCoinIds(data);
+  const valid = (data || []).filter((c) => COINS[c.id] && Number(c.current_price) > 0);
+  const missing = missingCoinIds(valid);
   if (missing.length) console.error(`[API] ${source} missing coins: ${missing.join(', ')}`);
-  return { source, data };
+  if (!valid.some((c) => c.id === 'bitcoin') || valid.length < 24) {
+    console.error(`[API] ${source} unusable: ${valid.length} valid coins${valid.some((c) => c.id === 'bitcoin') ? '' : ', no BTC'}`);
+    return null;
+  }
+  return { source, data: valid };
 }
 
 async function getCoins(env) {
-  try { const cg = await getCoinsCG(env); if (cg?.length) return checkedCoins('CoinGecko', cg); } catch (e) { console.error('[API] CG fail:', e.message); }
-  try { const cmc = await getCoinsCMC(env); if (cmc?.length) return checkedCoins('CoinMarketCap', cmc); } catch (e) { console.error('[API] CMC fail:', e.message); }
-  try { const bin = await getCoinsBinance(); if (bin?.length) return checkedCoins('Binance', bin); } catch (e) { console.error('[API] Binance fail:', e.message); }
+  try { const cg = await getCoinsCG(env); const checked = cg?.length && checkedCoins('CoinGecko', cg); if (checked) return checked; } catch (e) { console.error('[API] CG fail:', e.message); }
+  try { const cmc = await getCoinsCMC(env); const checked = cmc?.length && checkedCoins('CoinMarketCap', cmc); if (checked) return checked; } catch (e) { console.error('[API] CMC fail:', e.message); }
+  try { const bin = await getCoinsBinance(); const checked = bin?.length && checkedCoins('Binance', bin); if (checked) return checked; } catch (e) { console.error('[API] Binance fail:', e.message); }
   throw new Error('All price APIs failed');
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 8. ENHANCED DATA APIs — MOVERS FIX (Binance Primary)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+const MOVER_EXCLUDE = new Set(['USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDE', 'PYUSD', 'USD1', 'USDP', 'RLUSD', 'USDY', 'EUR', 'GBP', 'WBTC', 'WETH', 'STETH', 'WSTETH', 'WEETH', 'CBBTC', 'USDS', 'XAUT', 'PAXG']);
 
 async function getTopGainersLosersBinance() {
   try {
@@ -148,7 +155,6 @@ async function getTopGainersLosersBinance() {
       return null;
     }
     
-    const STABLE_BASES = new Set(['USDC', 'FDUSD', 'TUSD', 'DAI', 'USD1', 'USDP', 'EUR', 'GBP']);
     const mapped = data
       .filter(t => t.symbol.endsWith('USDT')
         && !/(UP|DOWN|BULL|BEAR)USDT$/.test(t.symbol)
@@ -158,7 +164,7 @@ async function getTopGainersLosersBinance() {
         current_price: parseFloat(t.lastPrice),
         price_change_percentage_24h: parseFloat(t.priceChangePercent),
       }))
-      .filter(t => !STABLE_BASES.has(t.symbol))
+      .filter(t => !MOVER_EXCLUDE.has(t.symbol))
       .sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h);
     
     if (!mapped.length) {
@@ -176,8 +182,6 @@ async function getTopGainersLosersBinance() {
     return null; 
   }
 }
-
-const MOVER_EXCLUDE = new Set(['USDT', 'USDC', 'DAI', 'FDUSD', 'TUSD', 'USDE', 'PYUSD', 'WBTC', 'WETH', 'STETH', 'WSTETH', 'WEETH', 'CBBTC', 'USDS', 'XAUT', 'PAXG']);
 
 // Market-wide movers from CoinGecko: scan the top 250 by market cap
 // (NOT just the tracked 32), drop stables/wrapped, normalize the shape.
@@ -207,25 +211,16 @@ async function getTopGainersLosers(env) {
   return null;
 }
 
-async function getCategories(env) {
+async function getMarketChart(coinId, days, env) {
   const key = env.COINGECKO_API_KEY;
   if (!key) return null;
   try {
-    const data = await api(`${COINGECKO_BASE}/coins/categories`, { headers: { 'x-cg-demo-api-key': key } });
-    return (data || []).slice(0, 8).map(c => ({ name: c.name, change: c.market_cap_change_24h || 0 }));
-  } catch (e) { console.error('[API] Categories fail:', e.message); return null; }
-}
-
-async function getMarketChart(coinId, days, env) {
-  const key = env.COINGECKO_API_KEY;
-  if (!key) return 0;
-  try {
     const data = await api(`${COINGECKO_BASE}/coins/${coinId}/market_chart?vs_currency=usd&days=${days}`, { headers: { 'x-cg-demo-api-key': key } });
     const prices = data.prices;
-    if (!prices || prices.length < 2) return 0;
+    if (!prices || prices.length < 2) return null;
     const first = prices[0][1], last = prices[prices.length - 1][1];
     return ((last - first) / first) * 100;
-  } catch (e) { console.error(`[API] Chart ${coinId} fail:`, e.message); return 0; }
+  } catch (e) { console.error(`[API] Chart ${coinId} fail:`, e.message); return null; }
 }
 
 async function getBinanceFutures(symbol, env = null) {
@@ -252,19 +247,25 @@ async function getBinanceFutures(symbol, env = null) {
 
 // One cached /derivatives fetch serves every symbol on the tick: the list
 // is ordered by volume, so BTC/ETH/SOL/XRP/DOGE Binance perps are on page 1.
-let cgDerivCache = { ts: 0, rows: null };
+let cgDerivCache = { ts: 0, rows: null, promise: null };
 // Test-only: drop the cached /derivatives rows so the next call fetches
 // fresh. The cache is module-level and shared across tests in one process —
 // without this, a test that mocks an EMPTY derivatives list (v6.1.14
 // futures) would see rows cached by an earlier test and pass wrongly.
-function __resetCgDerivCache() { cgDerivCache = { ts: 0, rows: null }; }
+function __resetCgDerivCache() { cgDerivCache = { ts: 0, rows: null, promise: null }; }
 async function getCgDerivativeRow(env, symbol) {
   try {
     if (!cgDerivCache.rows || Date.now() - cgDerivCache.ts > 300000) {
-      const key = env?.COINGECKO_API_KEY;
-      const rows = await api(`${COINGECKO_BASE}/derivatives?per_page=100&page=1`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1);
-      if (!Array.isArray(rows)) return null;
-      cgDerivCache = { ts: Date.now(), rows };
+      // Promise cache too: BTC/ETH/SOL start concurrently, so a rows-only
+      // cache still let all three fetch the same list.
+      cgDerivCache.promise ||= (async () => {
+        const key = env?.COINGECKO_API_KEY;
+        const rows = await api(`${COINGECKO_BASE}/derivatives?per_page=100&page=1`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1);
+        if (Array.isArray(rows)) cgDerivCache = { ts: Date.now(), rows, promise: null };
+        else cgDerivCache.promise = null;
+        return cgDerivCache.rows;
+      })().catch((e) => { cgDerivCache.promise = null; throw e; });
+      if (!(await cgDerivCache.promise)) return null;
     }
     return cgDerivCache.rows.find((r) => r.market === 'Binance (Futures)' && r.symbol === symbol && r.contract_type === 'perpetual') || null;
   } catch (e) { console.error('[API] CG derivatives fallback fail:', e.message); return null; }
@@ -287,9 +288,9 @@ async function getGlobalCMC(env) {
   const q = data.data?.quote?.USD || {};
   return {
     data: {
-      total_market_cap: { usd: q.total_market_cap || 0 },
-      total_volume: { usd: q.total_volume_24h || 0 },
-      market_cap_percentage: { btc: data.data?.btc_dominance || 0 }
+      total_market_cap: { usd: q.total_market_cap ?? null },
+      total_volume: { usd: q.total_volume_24h ?? null },
+      market_cap_percentage: { btc: data.data?.btc_dominance ?? null }
     }
   };
 }
@@ -380,4 +381,4 @@ async function getFearGreed(env = null, globalData = null) {
   return null;
 }
 
-export { calculateEmotionState, api, getCoinsCG, getCoinsCMC, getCoinsBinance, missingCoinIds, getCoins, getTopGainersLosersBinance, getTopGainersLosersCG, getTopGainersLosers, getCategories, getMarketChart, getBinanceFutures, getGlobal, getTrending, getFearGreed, __resetCgDerivCache };
+export { calculateEmotionState, api, getCoinsCG, getCoinsCMC, getCoinsBinance, missingCoinIds, getCoins, getTopGainersLosersBinance, getTopGainersLosersCG, getTopGainersLosers, getMarketChart, getBinanceFutures, getGlobal, getTrending, getFearGreed, __resetCgDerivCache };

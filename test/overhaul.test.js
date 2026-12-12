@@ -417,24 +417,18 @@ Fear & Greed index rises above 50, exiting extreme fear
 سناریو: پایه: نوسان در رنج $۴۱,۳۳۴–$۴۴,۳۶۳؛ شکست $۴۱,۳۳۴ → ادامه تسلیم؛ صعودی: بازیابی بالای $۴۴,۳۶۳ → رالی به سمت $۶۱,۲۴۳؛ نزولی: شکست $۴۱,۳۳۴ → شتاب نزول بدون حمایت مشخص.
 مراقبت: کمینه ۲۴ساعته $۴۱,۳۳۴ و بروزرسانی روزانه Fear & Greed`;
 
-test('v6.1.29 flagship: the real Dec 6 13:00 draft fails on exactly one number — the invalidation 50', async () => {
+test('v6.1.34 flagship: Dec 6 legacy invalidation is replaced; stale present claims and duplicate drivers fail', async () => {
   const { validateFlagship } = await import('../src/ai.js');
   const s = dec6_1300State();
   const v = validateFlagship(dec6_1300Draft, s);
   assert.equal(v.ok, false, 'the live draft was rejected');
-  // The notice read "ungrounded numbers: 50" — one bad VALUE, bracketed so
-  // it can never be misread as a count of fifty again. Nothing else failed:
-  // the draft met every Round 4 criterion (news-led overview, news driver,
-  // range-bound levels, 1-decimal numbers, full Persian summary).
-  // v6.1.30: the two-news-driver rule also fires on this draft (one news
-  // driver of three) — the invalidation 50 is still the only bad number.
-  assert.equal(v.errors.length, 2, v.errors.join('; '));
-  assert.ok(v.errors.some((e) => e === 'ungrounded numbers: [50]'), v.errors.join('; '));
-  // The same draft with a DATA-grounded invalidation (the 7d high from the
-  // DATA block) passes outright — the invalidation, not the draft, was bad.
-  const fixed = dec6_1300Draft.replace(
-    'Fear & Greed index rises above 50, exiting extreme fear',
-    'BTC reclaims $61,243 (the 7d high), breaking the capitulation range')
+  assert.equal(v.errors.length, 3, v.errors.join('; '));
+  assert.ok(!v.errors.some((e) => e.includes('ungrounded numbers')), 'legacy model invalidation is stripped, not judged');
+  assert.ok(v.errors.filter((e) => e.includes('current BTC $44,025')).length === 2, v.errors.join('; '));
+  assert.ok(!v.parsed.invalidation.includes('50'), v.parsed.invalidation);
+  const fixed = dec6_1300Draft
+    .replace('reports Bitcoin rebounding', 'reported earlier that Bitcoin was rebounding')
+    .replace('coinciding with BTC rebound', 'coinciding with an earlier BTC rebound')
     .replace('2. BTC weekly collapse — 7d change -25.9%',
       '2. Binance post-quantum upgrade — exchange security move lands amid the BTC weekly collapse of -25.9%');
   const fv = validateFlagship(fixed, s);
@@ -458,16 +452,16 @@ test('v6.1.29 flagship: Persian field check accepts Arabic Yeh/Kaf spellings, ty
   assert.ok(tv.errors.some((e) => e.includes('اتریش')), tv.errors.join('; '));
 });
 
-test('v6.1.29 flagship: prompt requires a DATA-grounded invalidation and all four Persian labels', async () => {
+test('v6.1.34 flagship: prompt omits model invalidation, dates headline prices and requires Persian labels', async () => {
   const { buildFlagshipPrompt } = await import('../src/ai.js');
   const s = v6State();
   const en = buildFlagshipPrompt(s, 'en');
-  assert.ok(en.includes('Never invent a threshold'), en);
-  assert.ok(en.includes('above 50'), en);
+  assert.ok(!en.includes('===INVALIDATION==='), en);
+  assert.ok(en.includes("true only as of that headline's publication time"), en);
   assert.ok(en.includes('ALL FOUR ARE MANDATORY'), en);
   const fa = buildFlagshipPrompt(s, 'fa');
-  assert.ok(fa.includes('Never invent a threshold'), fa);
-  assert.ok(fa.includes('above 50'), fa);
+  assert.ok(!fa.includes('===INVALIDATION==='), fa);
+  assert.ok(fa.includes("true only as of that headline's publication time"), fa);
 });
 
 test('v6.1.29 AI chain: a provider that sends headers then goes silent is aborted at the deadline', async () => {
@@ -708,7 +702,7 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
     assert.ok(notify.text.includes('<b>AI analysis failed</b>'), notify.text);
-    assert.ok(notify.text.includes('version: v6.1.33') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
+    assert.ok(notify.text.includes('version: v6.1.34') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
     assert.ok(notify.text.includes('• Google gemini-3.6-flash initial: circuit open'), notify.text);
     assert.ok(notify.text.includes('• Google gemini-3.5-flash-lite #1 initial: invalid response (too short'), notify.text);
@@ -1343,7 +1337,7 @@ test('v6.1.11 CPU diet: sendRich builds the classic fallback only when rich fail
   let classicSent = null;
   globalThis.fetch = async (url, options = {}) => {
     const u = String(url);
-    if (u.includes('sendRichMessage')) return { ok: false, status: 400, json: async () => ({ ok: false, description: 'bad' }), text: async () => 'bad' };
+    if (u.includes('sendRichMessage')) return { ok: false, status: 400, json: async () => ({ ok: false, description: 'Bad Request: unsupported rich markup parse error' }), text: async () => 'bad' };
     if (u.includes('sendMessage')) { classicSent = JSON.parse(options.body); return { ok: true, status: 200, json: async () => ({ ok: true, result: {} }), text: async () => '' }; }
     throw new Error('unexpected fetch ' + u);
   };
@@ -1378,7 +1372,7 @@ test('v6.1.11 CPU diet: watcher reuses the shared state macro without re-fetchin
 
 test('v6.1.11 CPU diet: fmt.price cached formatters match toLocaleString output', () => {
   for (const n of [0, 0.00012345, 0.05, 0.5, 1, 9.99, 999.99, 1000, 123456, 78000, 1234567.89]) {
-    const expected = !n ? '$0.00'
+    const expected = !n ? '0.00'
       : n >= 1000 ? n.toLocaleString('en-US', { maximumFractionDigits: 0 })
       : n >= 1 ? n.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
       : n >= 0.01 ? n.toLocaleString('en-US', { minimumFractionDigits: 4, maximumFractionDigits: 4 })
@@ -1415,11 +1409,11 @@ test('v6.1.12 flagship truncation: a draft cut off at the token cap notifies wit
     assert.ok(notify, 'admin got the failure notice');
     const txt = JSON.stringify(notify);
     assert.ok(txt.includes('Flagship analysis failed validation'), 'notice names the failure');
-    assert.ok(txt.includes('missing section INVALIDATION'), 'notice lists the missing tail section');
+    assert.ok(txt.includes('missing section PERSIAN'), 'notice lists the missing tail section');
     assert.ok(txt.includes('truncated'), 'notice names the truncation cause');
     assert.ok(txt.includes(`rejected draft: ${truncDraft.length} chars`), 'notice carries the draft length');
     const rej = JSON.parse(await kv.get('flagship:lastRejected'));
-    assert.ok(rej && rej.errors.includes('missing section INVALIDATION'), 'rejected draft kept in KV with its errors');
+    assert.ok(rej && rej.errors.includes('missing section PERSIAN'), 'rejected draft kept in KV with its errors');
     assert.equal(rej.draft, truncDraft, 'full rejected draft kept for inspection');
     assert.ok(orBodies.length >= 1, 'OpenRouter was asked (initial + retry)');
     assert.ok(orBodies.every((b) => b.max_tokens === 8192), 'flagship asks for 8192 output tokens');
@@ -1567,14 +1561,14 @@ test('v6.1.15 sticker: empty set skips with a reason, failed fetch returns the e
     assert.equal(await sendChannelSticker(env), 'sent');
     assert.ok(tg.some((b) => b.sticker === FALLBACK_STICKER_FILE_ID), 'must send the verified fallback file_id');
   } finally { globalThis.fetch = realFetch; }
-  // Failed fetch: Telegram answers ok:false — the status must carry the error.
+  // Failed lookup: the verified fallback still sends.
   globalThis.fetch = async (url) => {
     if (String(url).includes('getStickerSet')) return httpRes(200, { ok: false, error_code: 400, description: 'Bad Request: STICKERSET_INVALID' });
-    return httpRes(200, {});
+    return tgOkRes;
   };
   try {
     const env = { TELEGRAM_CHANNEL_ID: '-100123', TELEGRAM_BOT_TOKEN: 'tok', ALERTS_KV: makeKVStub() };
-    assert.equal(await sendChannelSticker(env), 'error: Bad Request: STICKERSET_INVALID');
+    assert.equal(await sendChannelSticker(env), 'sent');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -1669,6 +1663,7 @@ test('v6.1.19 sticker: a failed sticker never blocks the analysis, but the admin
   globalThis.fetch = async (url, options = {}) => {
     const u = String(url);
     if (u.includes('getStickerSet')) return httpRes(200, { ok: false, error_code: 400, description: 'Bad Request: STICKERSET_INVALID' });
+    if (u.includes('sendSticker')) return httpRes(200, { ok: false, error_code: 400, description: 'Bad Request: sticker rejected' });
     if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
     // OpenRouter, not Gemini: earlier tests memo the Gemini geo-block for
     // 30 min, so a Gemini draft would never arrive in this process.
@@ -2194,7 +2189,7 @@ test('v6.1.28 flagship prompt: the news-driver requirement and the range-bound L
 test('v6.1.28 news: one topic cluster cannot crowd out the day — cap 2 per topic, widened keywords, entities decoded', async () => {
   const { buildMarketState } = await import('../src/state.js');
   const coins = senderCoins();
-  const item = (title, hh) => `<item><title>${title}</title><pubDate>Fri, 05 Dec 2026 ${hh}:00:00 GMT</pubDate></item>`;
+  const item = (title, hh) => { const [h,m=0]=String(hh).split(':').map(Number); return `<item><title>${title}</title><pubDate>${new Date(Date.now()-((24-h)*60-m)*60000).toUTCString()}</pubDate></item>`; };
   const rssCT = `<rss><channel>${item('From Bitcoin to Zcash: How Crypto Projects Are Moving to Go Quantum-Safe', '20')}${item('Bitcoin defends $50K as stocks ignore US jobs miss over Nvidia woes', '19:30')}${item('Why Metaplanet might sell Bitcoin to buy back its stock', '12')}</channel></rss>`;
   const rssDecrypt = `<rss><channel>${item('Ethereum\u0027s next post-quantum test puts 65,536 validators on the clock', '19')}${item('Quantum security scare aside, don\u0027t forget the dollar and U.S. payrolls data', '18')}${item('Trump Media transfers $25M to cover margin call on Bitcoin-backed loan: Report', '11')}${item('Cathie Wood&#39;s ARK Buys $37 Million in Crypto Stocks, Bitcoin ETF as Market Crashes', '09')}</channel></rss>`;
   const rssCD = `<rss><channel>${item('Bitcoin falls below $42,000, leaving leveraged traders and bitcoin-backed borrowers exposed', '10:30')}${item('OpenAI revenue said to fall short of target, sparking global AI selloff', '10')}</channel></rss>`;
@@ -2355,7 +2350,7 @@ test('v6.1.32 Gemini-first: 503 retries Google, invalid drafts get exact repair,
     n = 0;
     x = await run(() => geminiRes(++n === 1 ? 'x'.repeat(68) : flagshipDraft));
     assert.equal(x.r.source, 'Gemini');
-    const bad = flagshipDraft.replace('$76,800–$81,500 invalidates', '$64,250 invalidates'); n = 0; repair = '';
+    const bad = flagshipDraft.replace('ISM Manufacturing PMI lands today;', 'ISM Manufacturing PMI lands today near invented $64,250 support;'); n = 0; repair = '';
     x = await run((u, o) => { n++; if (n === 2) repair = JSON.parse(o.body).contents[0].parts[0].text; return geminiRes(n === 1 ? bad : flagshipDraft); });
     assert.equal(x.r.source, 'Gemini'); assert.ok(repair.includes('ungrounded numbers'));
     // Persistent ungrounded output still rejects when the emergency net is down.

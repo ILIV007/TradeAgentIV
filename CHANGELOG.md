@@ -3,6 +3,18 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.34] — 2026-12-12
+
+### Fixed — completion audit: fresh evidence, durable runs, truthful delivery
+
+- News is dated, at most 36 hours old, deduplicated, age-labelled and reserves watchlist slots; a bounded present-price guard rejects stale direct BTC price claims in the flagship verdict/overview/drivers while exempting scenarios, explicitly past claims, non-price figures (OI/volume/supply/flows/cap) and M/B/T amounts. Invalidation is derived deterministically from the base case and real range bounds; with no sparkline, scenario levels are deterministically NONE in prompt and validator. Scenario levels/sides, exactly three drivers, distinct headline topic sets, Persian digits and ordered non-empty Persian labels are enforced; funding/stablecoin precision and RV7d naming are aligned.
+- Every AI provider boundary records provider, exact model, mode, timestamps, duration, outcome and errors; results carry calls and the actually accepted winning call. Flagship history keeps 60 entries with both attempts, validated/send-failed/send-partial/sent/dedup outcomes, draft length, message id and format. Standard bundle AI is numerically grounded and repaired through the same validator path.
+- Missing data stays null/`—` instead of zero or F&G 50; price sources require BTC and enough valid coins; categories and redundant charts/fetches are removed, derivatives share one promise, body reads time out, DeFi requires both stablecoin legs, weekly calls are mature and date-keyed, futures/movers omit empty or excluded rows, and macro-null skips the calendar without stopping the spike poll.
+- Telegram sends do not retry deterministic or ambiguous non-idempotent failures, honour one 429 `retry_after` within 10s (longer is surfaced, never retried early), fall back from Rich on any definite 400, split classic HTML at 4096 with partial chunks recorded and dedup-stamped, escape model HTML, self-heal stickers and delete definite-failure orphans. Dedup locks are read with tokens, post-send bookkeeping cannot erase a live post, manual/panel/admin outcomes distinguish sent/dedup/no post/unknown, Send All returns real posts without a fake race, and price/alert failures do not kill dispatch.
+- Private AI is private-chat-only with per-user/global public cooldowns and flagship repair; custom prompts expire and recheck admin/non-empty; config writes are truthful; Resend uses one fresh Rich payload with age; macro markers save per event and poll failures notify; detailed settings are admin-only.
+
+External limits remain honest: Deribit may be unreachable from the Worker, macro actuals/ETF exact flows are not invented, Groq is optional, and webhook-secret configuration remains an owner step (the bot does not fail closed before that configuration exists). Cron patterns are unchanged.
+
 ## [6.1.33] — 2026-12-12
 
 ### Fixed — every admin failure report identifies its exact run
