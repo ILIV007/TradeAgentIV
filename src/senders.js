@@ -407,8 +407,8 @@ export function buildFlagshipFailureDetail({ source, text, preview, errors, atte
     ...(attempt === 1 ? ['retry skipped: shared 120s budget exhausted'] : []),
     // v6.1.30: 4+4, not 2+2 — the Dec 8/9 notices hid whether steps 5-6
     // ever ran; the full failure list is the diagnosis.
-    ...firstReasons.slice(0, 4),
-    ...(attempt === 2 ? reasons.slice(0, 4) : []),
+    ...firstReasons.slice(0, 7),
+    ...(attempt === 2 ? reasons.slice(0, 7) : []),
   ];
 }
 
@@ -489,7 +489,7 @@ async function sendChannelFlagship(env, shared = null) {
           // (Workers AI timeout, Nemotron aborted) — re-running them ate
           // the retry on Dec 8/9/10. Gemini stays: its 503 is transient
           // and the Dec 11 13:00 retry save came from Gemini itself.
-          const skipRetry = [...new Set([firstSource, ...firstTimedOut.filter((x) => x !== 'Gemini')].filter(Boolean))];
+          const skipRetry = [...new Set([firstSource, ...firstTimedOut].filter((x) => x && x !== 'Gemini'))]; // v6.1.32: NEVER skip Gemini — an invalid Gemini draft used to ban Google from its own retry
           result = await getAIAnalysis(env, retryPrompt, { raw: true, skipSources: skipRetry, deadline: flagshipDeadline, validateDraft });
         } catch (e) {
           // A throwing retry used to die silently with no record and no
@@ -517,7 +517,7 @@ async function sendChannelFlagship(env, shared = null) {
       // whether the model stopped early (truncated) or skipped the sections.
       await kvPutJSON(env, 'flagship:lastRejected', { ts: Date.now(), errors, source: result?.source || firstSource || null, draftLen: text?.length || 0, draft: text || null, reasons: attempt === 2 ? [...firstReasons, ...reasons] : firstReasons, attempt }, 7 * 86400);
       await kvPutJSON(env, 'flagship:lastAttempt', { ts: Date.now(), ok: false, attempt, errors }, 7 * 86400);
-      const block = detail.slice(0, 12).map((l) => `• ${esc(l)}`).join('\n');
+      const block = detail.slice(0, 20).map((l) => `• ${esc(l)}`).join('\n');
       await notifyAdmin(env, '⚠️ <b>Flagship analysis failed validation</b> — no post was sent to the channel.' + (block ? `\n${block}` : ''));
       return;
     }
