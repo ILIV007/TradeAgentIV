@@ -1,0 +1,72 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { makeRunContext, formatAdminReport } from '../src/reports.js';
+import { getAIAnalysis, getLastAIRunDiagnostics, aiDiagnosticsDetails } from '../src/ai.js';
+import { sendChannelTrending } from '../src/senders.js';
+
+const slot = Date.parse('2026-12-12T08:00:00.000Z');
+
+test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
+  const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
+  const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
+  assert.match(text, /version: v6\.1\.33/);
+  assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
+  assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
+  assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
+  assert.match(text, /finished: 2026-12-12 11:31:32 Asia\/Tehran/);
+  assert.match(text, /duration: 90\.0s/);
+  assert.ok(text.includes('&lt;b&gt;bad&lt;/b&gt; &amp; broken'));
+});
+
+test('manual report never invents a slot; secrets and long details are bounded', () => {
+  const run = makeRunContext('flagship analysis', { startedTs: slot });
+  const details = [`error: https://example.com/x?key=hidden-value Authorization: Bearer hidden-value`, ...Array.from({ length: 80 }, (_, i) => `detail ${i} ${'x'.repeat(100)}`)];
+  const text = formatAdminReport({ title: 'Manual failure', run, outcome: 'no channel post', finishedTs: slot + 1500, details });
+  assert.match(text, /trigger: manual/);
+  assert.match(text, /scheduled slot: none \(manual run\)/);
+  assert.ok(!text.includes('hidden-value'));
+  assert.ok(text.length <= 3900, text.length);
+  assert.match(text, /middle details omitted/);
+  assert.match(text, /detail 79/);
+});
+
+test('no-data skip uses the scheduled context', async () => {
+  const sent = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => { sent.push(JSON.parse(options.body)); return { ok: true, json: async () => ({ ok: true, result: {} }) }; };
+  try {
+    await sendChannelTrending({ TELEGRAM_BOT_TOKEN: 'test', ADMIN_ID: '999', TELEGRAM_CHANNEL_ID: '-100123' }, makeRunContext('trending', { trigger: 'scheduled', cron: '*/30 * * * *', scheduledTs: slot, startedTs: slot }));
+    assert.match(sent[0].text, /Trending skipped — no data/);
+    assert.match(sent[0].text, /outcome: skipped; no channel post/);
+    assert.match(sent[0].text, /2026-12-12 11:30:00 Asia\/Tehran/);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('AI diagnostics name initial, repairs, clean HTTP errors and emergency fallback', async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('generativelanguage')) return { ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text: 'draft '.repeat(60) }] }, finishReason: 'STOP' }] }) };
+    return { ok: false, status: 429, text: async () => JSON.stringify({ error: { message: 'Provider returned error', metadata: { raw: JSON.stringify({ error: { message: 'rate limited upstream' } }) } } }) };
+  };
+  try {
+    const result = await getAIAnalysis({ GEMINI_API_KEY: 'test', OPENROUTER_API_KEY: 'test' }, 'prompt', { raw: true, deadline: Date.now() + 20000, validateDraft: () => ({ ok: false, errors: ['missing VERDICT'] }) });
+    assert.equal(result, null);
+    const lines = aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI').join('\n');
+    assert.match(lines, /budget: 20\.0s; remaining:/);
+    assert.match(lines, /emergency fallback: ran/);
+    assert.match(lines, /gemini-3\.5-flash-lite #1 initial/);
+    assert.match(lines, /repair 1/);
+    assert.match(lines, /repair 2/);
+    assert.match(lines, /gemini-3\.6-flash repair 1/);
+    assert.match(lines, /emergency OpenRouter Nemotron.*HTTP 429 — rate limited upstream/);
+    assert.match(lines, /\[call \d\d:\d\d:\d\d Tehran; \+.*from AI start; duration/);
+    assert.match(lines, /validation errors: missing VERDICT/);
+    assert.ok(!lines.includes('{"error"'));
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('AI diagnostics preserve retry labels and timeout status', () => {
+  const lines = aiDiagnosticsDetails({ startedTs: slot, deadline: slot + 60000, finishedTs: slot + 20000, fallbackRan: false, reasons: ['Google gemini-3.5-flash-lite #1 retry 1: Timeout after 20000ms'], validation: null }, 'AI').join('\n');
+  assert.match(lines, /retry 1: Timeout after 20000ms/);
+  assert.match(lines, /remaining: 40\.0s; emergency fallback: did not run/);
+});

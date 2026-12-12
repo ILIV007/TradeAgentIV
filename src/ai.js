@@ -3,6 +3,7 @@ import { GEMINI_URL, GEMINI_FALLBACK_URL, OPENROUTER_URL, GROQ_URL, COINS } from
 import { fetchWithTimeout, cleanMarkdown, fmt, getShortModelName, hashPrompt } from './utils.js';
 import { getConfig, setConfig } from './store.js';
 import { newsTopics } from './state.js';
+import { formatTehran, formatDuration, safeReportText } from './reports.js';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 10. AI CACHE & CIRCUIT BREAKER — [FIX v4.2.7] ADDED MISSING FUNCTIONS
@@ -80,17 +81,20 @@ let geminiGeoBlockedUntil = 0;
 // distinguish transient capacity (wait and retry Google) from an invalid
 // draft (repair it with the exact validator errors) from a hard stop.
 let lastGeminiOutcome = null;
+let lastAIRun = null;
 // Test-only: drop the geo-block memo. It is module-level and lives for the
 // whole test process — without this, a test that needs Gemini after the
 // geo-block test would be skipped for 30 minutes of process time.
 function __resetGeminiGeoBlock() { geminiGeoBlockedUntil = 0; }
-function noteAIFailure(line) {
-  lastAIFailureReasons.push(line);
+function noteAIFailure(line, callStartedTs = null) {
+  const now = Date.now();
+  const timing = callStartedTs ? ` [call ${formatTehran(callStartedTs).slice(11, 19)} Tehran; +${formatDuration(callStartedTs - (lastAIRun?.startedTs || callStartedTs))} from AI start; duration ${formatDuration(now - callStartedTs)}]` : '';
+  lastAIFailureReasons.push(`${line}${timing}`);
   const head = String(line).split(':')[0].toLowerCase();
   let src = null;
-  if (head.startsWith('gemini')) src = 'Gemini';
-  else if (head.startsWith('workers-ai')) src = 'Workers AI';
-  else if (head.startsWith('groq')) src = 'Groq';
+  if (head.includes('gemini')) src = 'Gemini';
+  else if (head.includes('workers-ai')) src = 'Workers AI';
+  else if (head.includes('groq')) src = 'Groq';
   else if (head.includes('nemotron')) src = 'Nemotron';
   else if (head.includes('gemma')) src = 'Gemma';
   if (src) {
@@ -99,7 +103,34 @@ function noteAIFailure(line) {
   }
 }
 function getLastAIFailureReasons() { return [...lastAIFailureReasons]; }
-const shortErr = (s) => String(s || '').replace(/\s+/g, ' ').slice(0, 80);
+function getLastAIRunDiagnostics() {
+  return lastAIRun ? { ...lastAIRun, finishedTs: Date.now(), reasons: [...lastAIFailureReasons], validation: lastAIValidation } : null;
+}
+function aiDiagnosticsDetails(diag, label = 'AI', { includeDraft = true } = {}) {
+  if (!diag) return [];
+  const budget = diag.deadline ? `${formatDuration(diag.deadline - diag.startedTs)}; remaining: ${formatDuration(Math.max(0, diag.deadline - diag.finishedTs))}` : 'not set (cache or early return)';
+  const v = diag.validation;
+  return [
+    `${label} started: ${formatTehran(diag.startedTs)}; budget: ${budget}; emergency fallback: ${diag.fallbackRan ? 'ran' : 'did not run'}`,
+    ...diag.reasons,
+    ...(includeDraft && v?.draft ? [
+      `rejected draft source: ${v.source || 'unknown'}; length: ${v.draft.length} chars`,
+      ...(v.errors?.length ? [`validation errors: ${v.errors.join('; ')}`] : []),
+      `preview: “${String(v.draft).replace(/\s+/g, ' ').trim().slice(0, 120)}”`,
+    ] : []),
+  ];
+}
+const shortErr = (x) => safeReportText(x, 200);
+function providerMessage(text) {
+  try {
+    const j = JSON.parse(text);
+    if (typeof j === 'string') return providerMessage(j);
+    const raw = j?.error?.metadata?.raw;
+    if (typeof raw === 'string') { const nested = providerMessage(raw); if (nested) return nested; }
+    return j?.error?.message || (typeof j?.error === 'string' ? j.error : '') || j?.message || '';
+  } catch { return String(text || '').trim(); }
+}
+const httpError = (status, text) => `HTTP ${status}${providerMessage(text) ? ` — ${safeReportText(providerMessage(text), 180)}` : ''}`;
 
 // Returns '' when valid, otherwise a short reason (same checks, same order
 // as the old boolean validator).
@@ -176,11 +207,11 @@ function joinPartial(head, tail) {
   return `${head.trimEnd()} ${t}`;
 }
 
-async function finishDraft(name, text, validateDraft, complete, source) {
+async function finishDraft(name, text, validateDraft, complete, source, note = noteAIFailure) {
   const chk = validateDraft(text);
   if (chk.ok) return text.trim();
   if (!chk.truncated) {
-    noteAIFailure(`${name}: invalid draft (${(chk.errors || [])[0] || 'validation failed'})`);
+    note(`${name}: invalid draft (${(chk.errors || [])[0] || 'validation failed'})`);
     // The chain rejected this draft — keep it for the caller's failure
     // record/notice, so the slot still names the draft, its errors and the
     // provider that produced it. `source` is the display source the chain
@@ -191,14 +222,14 @@ async function finishDraft(name, text, validateDraft, complete, source) {
   }
   const cont = await complete();
   if (!cont) {
-    noteAIFailure(`${name}: truncated draft, no budget left to complete`);
+    note(`${name}: truncated draft, no budget left to complete`);
     lastAIValidation = { errors: chk.errors || [], draft: text, truncated: true, source: source || name };
     return null;
   }
   const joined = joinPartial(text, cont);
   const joinedChk = validateDraft(joined);
   if (joinedChk.ok) return joined;
-  noteAIFailure(`${name}: truncated draft, completion did not validate`);
+  note(`${name}: truncated draft, completion did not validate`);
   lastAIValidation = { errors: joinedChk.errors || [], draft: text, truncated: true, source: source || name };
   return null;
 }
@@ -211,20 +242,22 @@ function isValidAIResponse(text) {
 
 async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = {}) {
   const label = opts.label || name;
+  const callStartedTs = Date.now();
+  const note = (line) => noteAIFailure(line, callStartedTs);
   lastGeminiOutcome = null;
   if (!env.GEMINI_API_KEY) {
     console.log(`[AI] ${name} skipped: No GEMINI_API_KEY`);
-    noteAIFailure(`${label}: no key`); lastGeminiOutcome = { kind: 'hard' };
+    note(`${label}: no key`); lastGeminiOutcome = { kind: 'hard' };
     return null;
   }
   if (Date.now() < geminiGeoBlockedUntil) {
     console.log(`[AI] ${name} skipped: Gemini geo-blocked from this location`);
-    noteAIFailure(`${label}: skipped (Gemini geo-blocked)`); lastGeminiOutcome = { kind: 'hard' };
+    note(`${label}: skipped (Gemini geo-blocked)`); lastGeminiOutcome = { kind: 'hard' };
     return null;
   }
   if (await isCircuitOpen(env, name)) {
     console.log(`[AI] ${name} circuit OPEN, skipping`);
-    noteAIFailure(`${label}: circuit open`); lastGeminiOutcome = { kind: 'hard' };
+    note(`${label}: circuit open`); lastGeminiOutcome = { kind: 'hard' };
     return null;
   }
   try {
@@ -241,7 +274,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
     
     if (!res.ok) {
       const txt = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status} ${txt.slice(0, 100)}`);
+      throw new Error(httpError(res.status, txt));
     }
     
     const data = await res.json();
@@ -261,13 +294,13 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       if (isRawDraftUsable(text)) {
         // ...but a MAX_TOKENS finish means the draft was cut off at the cap —
         // record it so the caller can tell truncation from a format skip.
-        if (data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') noteAIFailure(`${label}: truncated at max_tokens`);
+        if (data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') note(`${label}: truncated at max_tokens`);
         if (opts.validateDraft) {
           const done = await finishDraft(label, text, opts.validateDraft, async () => {
             const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
             if (remain < 3000) return null;
-            return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}), ...(opts.signal ? { signal: opts.signal } : {}) });
-          }, 'Gemini');
+            return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}), ...(opts.signal ? { signal: opts.signal } : {}), label: `${label} completion` });
+          }, 'Gemini', note);
           if (done) {
             console.log(`[AI] ${name} SUCCESS (raw, validated), length:`, done.length);
             await closeCircuit(env, name);
@@ -282,7 +315,8 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       }
       console.log(`[AI] ${name} returned empty text`);
       const reason = aiValidationReason(text) || 'empty response';
-      noteAIFailure(`${label}: invalid response (${reason})`);
+      note(`${label}: invalid response (${reason})`);
+      lastAIValidation = { errors: [reason], draft: text || null, truncated: false, source: 'Gemini' };
       lastGeminiOutcome = { kind: 'invalid', errors: [reason], draft: text || null };
       return null;
     }
@@ -296,17 +330,18 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
     console.log(`[AI] ${name} returned empty/invalid text:`, text ? `"${text.slice(0, 50)}..."` : 'null');
     const finishReason = data?.candidates?.[0]?.finishReason;
     const reason = finishReason === 'MAX_TOKENS' ? 'truncated (MAX_TOKENS)' : (aiValidationReason(text) || 'empty response');
-    noteAIFailure(`${label}: invalid response (${reason})`);
+    note(`${label}: invalid response (${reason})`);
+    lastAIValidation = { errors: [reason], draft: text || null, truncated: finishReason === 'MAX_TOKENS', source: 'Gemini' };
     lastGeminiOutcome = { kind: 'invalid', errors: [reason], draft: text || null };
     return null;
   } catch (e) {
     console.error(`[AI] ${name} fail:`, e.message);
     if (e.message.includes('User location is not supported')) {
       geminiGeoBlockedUntil = Date.now() + 30 * 60000;
-      noteAIFailure(`${label}: geo-blocked (Gemini API not supported from the worker's egress location)`);
+      note(`${label}: geo-blocked (Gemini API not supported from the worker's egress location)`);
       lastGeminiOutcome = { kind: 'hard' };
     } else {
-      noteAIFailure(`${label}: ${shortErr(e.message)}`);
+      note(`${label}: ${shortErr(e.message)}`);
       // Capacity/rate/server/timeout failures are exactly what a spaced
       // Google retry is for. v6.1.31 tripped a 5-minute circuit on 429,
       // guaranteeing the slot could not recover through Gemini.
@@ -321,6 +356,7 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   lastAIFailedSources = new Set();
   lastAITimedOutSources = new Set();
   lastAIValidation = null;
+  lastAIRun = { startedTs: Date.now(), deadline: null, fallbackRan: false };
   // Raw mode (v6 flagship/flash): no legacy format gate — the caller's own
   // validator judges the draft — and the legacy cache is neither read nor
   // written, so raw drafts never enter or are served from it.
@@ -352,6 +388,7 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // critical path — it timed out live at 15s, 16s and 25s and only ate
   // the budget. One global deadline still bounds everything.
   const deadline = opts?.deadline || Date.now() + 90000;
+  lastAIRun.deadline = deadline;
   const remain = () => deadline - Date.now();
   if (remain() <= 0) { console.log('[AI] deadline already exhausted, skipping chain'); return null; }
   // v6.1.29 hard wall: the per-step caps are min(cap, remain()), yet Dec 6
@@ -371,7 +408,7 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // attempt 1: Nemotron 'operation was aborted', steps 5-6 never ran,
   // despite the v6.1.30 reserves). A per-step signal stays wired through
   // res.json()/res.text() via fetchWithTimeout's external listener.
-  const stepSignal = (capMs) => AbortSignal.any([chainSignal, AbortSignal.timeout(capMs)]);
+  const stepSignal = (capMs) => AbortSignal.any([chainSignal, AbortSignal.timeout(Math.max(0, Math.floor(capMs)))]);
   const geminiResult = async (t) => {
     const result = { text: t, source: 'Gemini' };
     if (!raw) await setAICache(env, promptHash, result);
@@ -397,19 +434,21 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   };
 
   if (!skip.has('Gemini')) {
-    let p = prompt, transientRetries = 0, repairs = 0;
+    let p = prompt, transientRetries = 0, repairs = 0, mode = 'initial';
     for (let call = 1; call <= 4; call++) {
-      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `gemini-3.5-flash-lite #${call}`);
+      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `Google gemini-3.5-flash-lite #${call} ${mode}`);
       if (text) return await geminiResult(text);
       const outcome = lastGeminiOutcome;
       if (outcome?.kind === 'transient' && transientRetries < waits.length) {
         const wait = waits[transientRetries++];
         if (remain() <= fallbackReserve + wait + 5000) break;
+        mode = `retry ${transientRetries}`;
         await sleep(wait);
         continue;
       }
       if (outcome?.kind === 'invalid' && repairs < 2 && remain() > fallbackReserve + 5000) {
         repairs++;
+        mode = `repair ${repairs}`;
         p = buildRepairPrompt(prompt, outcome);
         continue;
       }
@@ -418,14 +457,15 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     // A different Google model can have capacity when Flash-Lite does not;
     // it comes before any external fallback, and also gets one repair.
     if (remain() > fallbackReserve + 3000 && Date.now() >= geminiGeoBlockedUntil) {
-      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'gemini-3.6-flash', { thinkingLevel: 'low' });
+      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low' });
       if (!text && lastGeminiOutcome?.kind === 'invalid' && remain() > fallbackReserve + 5000) {
-        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'gemini-3.6-flash repair', { thinkingLevel: 'low' });
+        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low' });
       }
       if (text) return await geminiResult(text);
     }
   }
 
+  lastAIRun.fallbackRan = true;
   // Emergency net only, inside the reserve: Groq (when keyed), Nemotron,
   // Gemma, free router. Per-step signals bound stalled bodies (v6.1.31).
   const groqCap = stepCap(8000, 12000);
@@ -457,7 +497,9 @@ const GROQ_MODEL = 'llama-3.3-70b-versatile';
 // Groq (OpenAI-shaped, separate infra, very fast). Active only when the
 // GROQ_API_KEY secret exists; silently skipped until then.
 async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
-  if (!env.GROQ_API_KEY) return null;
+  const callStartedTs = Date.now();
+  const note = (line) => noteAIFailure(line, callStartedTs);
+  if (!env.GROQ_API_KEY) { note('emergency Groq llama-3.3-70b-versatile: skipped (no key)'); return null; }
   try {
     console.log('[AI] Trying Groq: Llama 3.3 70B...');
     const res = await fetchWithTimeout(GROQ_URL, {
@@ -468,7 +510,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
     }, timeoutMs);
     if (!res.ok) {
       const errText = await res.text().catch(() => '');
-      throw new Error(`HTTP ${res.status} ${errText.slice(0, 100)}`);
+      throw new Error(httpError(res.status, errText));
     }
     const { text, error, finish } = extractChatText(await res.json());
     if (error) throw new Error(error);
@@ -476,13 +518,13 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
       // Raw mode: a non-empty draft passes, but a finish_reason of 'length'
       // means the model was cut off at the token cap — the caller's validator
       // will reject the tail-less draft, so record the cause here.
-      if (raw && finish === 'length') noteAIFailure('groq: truncated at max_tokens');
+      if (raw && finish === 'length') note('emergency Groq llama-3.3-70b-versatile: truncated at max_tokens');
       if (raw && opts.validateDraft) {
-        const done = await finishDraft('groq', text, opts.validateDraft, async () => {
+        const done = await finishDraft('emergency Groq llama-3.3-70b-versatile', text, opts.validateDraft, async () => {
           const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
           if (remain < 3000) return null;
           return await tryGroq(env, buildCompletionPrompt(prompt, text), true, Math.min(12000, remain), { ...(opts.signal ? { signal: opts.signal } : {}) });
-        }, 'Groq');
+        }, 'Groq', note);
         if (done) {
           console.log('[AI] Groq SUCCESS (raw, validated), length:', done.length);
           return done;
@@ -492,11 +534,12 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
       console.log('[AI] Groq SUCCESS, length:', text.length);
       return text;
     }
-    noteAIFailure(`groq: invalid response (${finish === 'length' ? 'truncated' : aiValidationReason(text)})`);
+    lastAIValidation = { errors: [finish === 'length' ? 'truncated' : aiValidationReason(text)], draft: text || null, truncated: finish === 'length', source: 'Groq' };
+    note(`emergency Groq llama-3.3-70b-versatile: invalid response (${finish === 'length' ? 'truncated' : aiValidationReason(text)})`);
     return null;
   } catch (e) {
     console.error('[AI] groq fail:', e.message);
-    noteAIFailure(`groq: ${shortErr(e.message)}`);
+    note(`emergency Groq llama-3.3-70b-versatile: ${shortErr(e.message)}`);
     return null;
   }
 }
@@ -505,17 +548,20 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
   console.log('[AI] Trying OpenRouter FREE models...');
   if (!env.OPENROUTER_API_KEY) {
     console.log('[AI] No OpenRouter key, giving up');
-    noteAIFailure('openrouter: no key');
+    noteAIFailure('emergency OpenRouter: no key', Date.now());
     return null;
   }
 
   for (let mi = 0; mi < models.length; mi++) {
     const model = models[mi];
+    const callStartedTs = Date.now();
+    const note = (line) => noteAIFailure(line, callStartedTs);
+    const label = `emergency OpenRouter ${getShortModelName(model)} (${model})`;
     const remaining = deadline - Date.now();
     if (remaining < 1500) { console.log('[AI] Global AI deadline reached, stopping chain'); break; }
     if (skipSources.has(getShortModelName(model))) {
       console.log(`[AI] ${model} skipped: produced the rejected draft`);
-      noteAIFailure(`openrouter ${getShortModelName(model)}: skipped (produced the rejected draft)`);
+      note(`${label}: skipped (produced the rejected draft)`);
       continue;
     }
     // v6.1.31: reserve = caps of the models after this one PLUS the
@@ -549,7 +595,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
       if (!res.ok) {
         const errText = await res.text().catch(() => '');
         console.log(`[AI] ${model} HTTP ${res.status}: ${errText.slice(0, 200)}`);
-        noteAIFailure(`openrouter ${getShortModelName(model)}: HTTP ${res.status} ${shortErr(errText)}`.trim());
+        note(`${label}: ${httpError(res.status, errText)}`);
         if (res.status === 429 && deadline - Date.now() > 12000) {
           console.log(`[AI] ${model} rate limited - waiting 3s before next model...`);
           await new Promise(r => setTimeout(r, 3000));
@@ -561,7 +607,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
       const { text, error, finish } = extractChatText(data);
       if (error) {
         console.log(`[AI] ${model} provider error: ${error}`);
-        noteAIFailure(`openrouter ${getShortModelName(model)}: ${shortErr(error)}`);
+        note(`${label}: ${shortErr(error)}`);
         continue;
       }
 
@@ -569,14 +615,14 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
         // Raw mode: a non-empty draft passes, but finish_reason 'length' means
         // the model was cut off at the token cap — the caller's validator will
         // reject the tail-less draft, so record the cause here.
-        if (raw && finish === 'length') noteAIFailure(`openrouter ${getShortModelName(model)}: truncated at max_tokens`);
+        if (raw && finish === 'length') note(`${label}: truncated at max_tokens`);
         if (raw && validateDraft) {
-          const done = await finishDraft(`openrouter ${getShortModelName(model)}`, text, validateDraft, async () => {
+          const done = await finishDraft(label, text, validateDraft, async () => {
             const remain = deadline - Date.now();
             if (remain < 3000) return null;
             const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources, undefined, signal);
             return r?.text || null;
-          }, getShortModelName(model));
+          }, getShortModelName(model), note);
           if (done) {
             const completed = { text: done, source: getShortModelName(model) };
             await setConfig(env, 'last_ai_provider', getShortModelName(model));
@@ -594,10 +640,11 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
         return result;
       }
       console.log(`[AI] ${model} returned invalid content`);
-      noteAIFailure(`openrouter ${getShortModelName(model)}: invalid response (${finish === 'length' ? 'truncated' : aiValidationReason(text)})`);
+      lastAIValidation = { errors: [finish === 'length' ? 'truncated' : aiValidationReason(text)], draft: text || null, truncated: finish === 'length', source: getShortModelName(model) };
+      note(`${label}: invalid response (${finish === 'length' ? 'truncated' : aiValidationReason(text)})`);
     } catch (e) {
       console.error(`[AI] ${model} fail:`, e.message);
-      noteAIFailure(`openrouter ${getShortModelName(model)}: ${shortErr(e.message)}`);
+      note(`${label}: ${shortErr(e.message)}`);
     }
   }
   return null;
@@ -617,15 +664,15 @@ async function testGeminiConnection(env) {
     if (res.status === 429) return { ok: false, error: 'Rate limited (429)', source: 'Gemini' };
     if (res.status === 400) {
       const txt = await res.text().catch(() => '');
-      return { ok: false, error: `Bad Request (400): ${txt.slice(0, 100)}`, source: 'Gemini' };
+      return { ok: false, error: httpError(400, txt), source: 'Gemini' };
     }
     if (!res.ok) return { ok: false, error: `HTTP ${res.status}`, source: 'Gemini' };
     const data = await res.json();
     const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
     if (text && text.toLowerCase().includes('ok')) return { ok: true, source: 'Gemini 3.5 Flash-Lite' };
-    return { ok: false, error: `Unexpected: ${text || 'empty'}`, source: 'Gemini' };
+    return { ok: false, error: `Unexpected: ${safeReportText(text || 'empty', 100)}`, source: 'Gemini' };
   } catch (e) {
-    return { ok: false, error: e.message, source: 'Gemini' };
+    return { ok: false, error: safeReportText(e.message, 180), source: 'Gemini' };
   }
 }
 
@@ -753,7 +800,7 @@ ${y.fearGreed != null ? `Fear & Greed: ${y.fearGreed}/100` : ''}
 Write the analysis now.`;
 }
 
-export { getAIAnalysis, getLastAIFailureReasons, getLastAIFailedSources, getLastAITimedOutSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
+export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // v6 AI PRODUCTS — prompts + grounding/structure validation (§3)

@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.33] — 2026-12-12
+
+### Fixed — every admin failure report identifies its exact run
+
+The 11:30 bundle notice could only be attributed to v6.1.31 by its old Workers AI timeout signature: it carried no time, version or job. One shared report format now covers scheduled and manual AI, flagship validation, cron dispatch/top-level and bundle failures, macro watcher/event flash, Trending/Futures/Movers no-data, sticker skips, send-all partial failures and admin webhook/HTTP failures. Each report names version, job, cron pattern or manual trigger, scheduled slot when one exists, started/finished timestamps with seconds in Asia/Tehran plus UTC ISO, duration and channel outcome. AI reports add the timed provider/model call sequence (initial, retry, repair, completion and emergency labels), clean HTTP/timeout status, validation errors, rejected draft source/length/preview, budget/remaining time and whether emergency fallback ran. Provider text is HTML-escaped, credential-shaped values and URL queries are redacted, nested provider JSON is reduced to its real message, and one message stays within Telegram length. Strict validation, Gemini-first architecture and cron patterns are unchanged.
+
 ## [6.1.32] — 2026-12-12
 
 ### Fixed — Gemini finishes the job; fallbacks are emergency-only
