@@ -39,14 +39,6 @@ async function isCircuitOpen(env, name) {
   } catch (e) { return false; }
 }
 
-async function tripCircuit(env, name, durationMs = 300000) {
-  if (!env.ALERTS_KV) return;
-  try {
-    await env.ALERTS_KV.put(`circuit:${name}`, JSON.stringify({ until: Date.now() + durationMs }), { expirationTtl: 600 });
-    console.log(`[CIRCUIT] ${name} tripped for ${durationMs}ms`);
-  } catch (e) {}
-}
-
 async function closeCircuit(env, name) {
   if (!env.ALERTS_KV) return;
   try {
@@ -84,6 +76,10 @@ function getLastAIValidation() { return lastAIValidation; }
 // Gemini call from this isolate will 400. Memoize it so later Gemini steps
 // skip instantly instead of burning the chain deadline (v6.1.6).
 let geminiGeoBlockedUntil = 0;
+// v6.1.32: structured outcome of the latest Gemini call, so the caller can
+// distinguish transient capacity (wait and retry Google) from an invalid
+// draft (repair it with the exact validator errors) from a hard stop.
+let lastGeminiOutcome = null;
 // Test-only: drop the geo-block memo. It is module-level and lives for the
 // whole test process — without this, a test that needs Gemini after the
 // geo-block test would be skipped for 30 minutes of process time.
@@ -169,6 +165,11 @@ function buildCompletionPrompt(prompt, partial) {
   return `${prompt}\n\nIMPORTANT: Your previous response was cut off mid-sentence before finishing. Continue it EXACTLY from where it stopped — do not repeat anything already written, do not restart, do not add any preamble. Complete every remaining section in the same format.\n\nCUT-OFF RESPONSE (ends mid-sentence):\n${partial}\n\nCONTINUATION:`;
 }
 
+function buildRepairPrompt(prompt, outcome) {
+  const errors = (outcome?.errors?.length ? outcome.errors : ['the response was incomplete or invalid']).join('; ');
+  return `${prompt}\n\nIMPORTANT — REPAIR, DO NOT START A DIFFERENT ANALYSIS: your previous response was rejected for exactly these reasons: ${errors}. Return the COMPLETE corrected response in the exact format above. Fix every listed issue, keep every number grounded in the DATA, remove or replace any ungrounded number with a DATA figure, and include every mandatory section and label. No preamble or explanation.${outcome?.draft ? `\n\nREJECTED RESPONSE:\n${outcome.draft}` : ''}`;
+}
+
 function joinPartial(head, tail) {
   const t = String(tail || '').trim();
   if (!t) return head.trim();
@@ -209,19 +210,21 @@ function isValidAIResponse(text) {
 }
 
 async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = {}) {
+  const label = opts.label || name;
+  lastGeminiOutcome = null;
   if (!env.GEMINI_API_KEY) {
     console.log(`[AI] ${name} skipped: No GEMINI_API_KEY`);
-    noteAIFailure(`${name}: no key`);
+    noteAIFailure(`${label}: no key`); lastGeminiOutcome = { kind: 'hard' };
     return null;
   }
   if (Date.now() < geminiGeoBlockedUntil) {
     console.log(`[AI] ${name} skipped: Gemini geo-blocked from this location`);
-    noteAIFailure(`${name}: skipped (Gemini geo-blocked)`);
+    noteAIFailure(`${label}: skipped (Gemini geo-blocked)`); lastGeminiOutcome = { kind: 'hard' };
     return null;
   }
   if (await isCircuitOpen(env, name)) {
     console.log(`[AI] ${name} circuit OPEN, skipping`);
-    noteAIFailure(`${name}: circuit open`);
+    noteAIFailure(`${label}: circuit open`); lastGeminiOutcome = { kind: 'hard' };
     return null;
   }
   try {
@@ -231,7 +234,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': env.GEMINI_API_KEY },
       body: JSON.stringify({
         contents: [{ parts: [{ text: prompt }] }],
-        generationConfig: { temperature: 0.3, maxOutputTokens: 8192, ...(opts.thinkingLevel ? { thinkingConfig: { thinkingLevel: opts.thinkingLevel } } : {}) }
+        generationConfig: { temperature: 0.3, maxOutputTokens: raw ? 2048 : 4096, ...(opts.thinkingLevel ? { thinkingConfig: { thinkingLevel: opts.thinkingLevel } } : {}) }
       }),
       ...(opts.signal ? { signal: opts.signal } : {}),
     }, opts.timeoutMs || 20000);
@@ -258,9 +261,9 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       if (isRawDraftUsable(text)) {
         // ...but a MAX_TOKENS finish means the draft was cut off at the cap —
         // record it so the caller can tell truncation from a format skip.
-        if (data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') noteAIFailure(`${name}: truncated at max_tokens`);
+        if (data?.candidates?.[0]?.finishReason === 'MAX_TOKENS') noteAIFailure(`${label}: truncated at max_tokens`);
         if (opts.validateDraft) {
-          const done = await finishDraft(name, text, opts.validateDraft, async () => {
+          const done = await finishDraft(label, text, opts.validateDraft, async () => {
             const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
             if (remain < 3000) return null;
             return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}), ...(opts.signal ? { signal: opts.signal } : {}) });
@@ -270,6 +273,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
             await closeCircuit(env, name);
             return done;
           }
+          lastGeminiOutcome = { kind: 'invalid', errors: lastAIValidation?.errors || [], draft: lastAIValidation?.draft || text };
           return null;
         }
         console.log(`[AI] ${name} SUCCESS (raw), length:`, text.length);
@@ -277,7 +281,9 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
         return text.trim();
       }
       console.log(`[AI] ${name} returned empty text`);
-      noteAIFailure(`${name}: invalid response (${aiValidationReason(text)})`);
+      const reason = aiValidationReason(text) || 'empty response';
+      noteAIFailure(`${label}: invalid response (${reason})`);
+      lastGeminiOutcome = { kind: 'invalid', errors: [reason], draft: text || null };
       return null;
     }
 
@@ -289,19 +295,22 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
 
     console.log(`[AI] ${name} returned empty/invalid text:`, text ? `"${text.slice(0, 50)}..."` : 'null');
     const finishReason = data?.candidates?.[0]?.finishReason;
-    noteAIFailure(`${name}: invalid response (${finishReason === 'MAX_TOKENS' ? 'truncated (MAX_TOKENS)' : aiValidationReason(text)})`);
+    const reason = finishReason === 'MAX_TOKENS' ? 'truncated (MAX_TOKENS)' : (aiValidationReason(text) || 'empty response');
+    noteAIFailure(`${label}: invalid response (${reason})`);
+    lastGeminiOutcome = { kind: 'invalid', errors: [reason], draft: text || null };
     return null;
   } catch (e) {
     console.error(`[AI] ${name} fail:`, e.message);
     if (e.message.includes('User location is not supported')) {
       geminiGeoBlockedUntil = Date.now() + 30 * 60000;
-      noteAIFailure(`${name}: geo-blocked (Gemini API not supported from the worker's egress location)`);
+      noteAIFailure(`${label}: geo-blocked (Gemini API not supported from the worker's egress location)`);
+      lastGeminiOutcome = { kind: 'hard' };
     } else {
-      noteAIFailure(`${name}: ${shortErr(e.message)}`);
-    }
-    if (e.message.includes('429') || e.message.includes('quota') || e.message.includes('exceeded') || e.message.includes('Rate limit')) {
-      console.log(`[AI] ${name} 429/quota → tripping circuit`);
-      await tripCircuit(env, name);
+      noteAIFailure(`${label}: ${shortErr(e.message)}`);
+      // Capacity/rate/server/timeout failures are exactly what a spaced
+      // Google retry is for. v6.1.31 tripped a 5-minute circuit on 429,
+      // guaranteeing the slot could not recover through Gemini.
+      lastGeminiOutcome = { kind: /HTTP (429|500|502|503|504)|timeout|aborted|fetch failed/i.test(e.message) ? 'transient' : 'hard' };
     }
     return null;
   }
@@ -333,17 +342,15 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     }
   }
 
-  // Chain (v6.1.18 order, owner's call): Google's own API is the PRIMARY —
-  // the GEMINI_API_KEY secret is registered, so Gemini direct is tried
-  // first and the chain falls back only when Google has no capacity (geo-
-  // block 400, 503, quota). Workers AI is the same-platform anchor right
-  // behind it; every step is a different infrastructure, Gemini is
-  // geo-aware, and steps whose binding/secret is absent skip silently. One
-  // global deadline bounds the chain; every step gets min(cap, rest).
-  // v6.1.23: callers may pass one absolute deadline (opts.deadline) shared
-  // across attempts — the flagship shares a single 120s budget for attempt
-  // 1 + retry (Nov 21: a fresh 90s retry pushed the tick past 3 min and
-  // died with no record, no notice, no post). Default stays 90s.
+  // v6.1.32 architecture (owner order 2026-12-12, superseding the old
+  // chain order): this bot makes only a handful of scheduled AI calls a
+  // day, so Gemini direct must normally FINISH the job. One transient 503
+  // or one invalid draft no longer hands the slot to slow free fallbacks:
+  // spaced Google retries for capacity, targeted repair with the exact
+  // validator errors for bad drafts, then Gemini 3.6. External providers
+  // are an emergency net only. Workers AI Qwen3.8-27B is out of the
+  // critical path — it timed out live at 15s, 16s and 25s and only ate
+  // the budget. One global deadline still bounds everything.
   const deadline = opts?.deadline || Date.now() + 90000;
   const remain = () => deadline - Date.now();
   if (remain() <= 0) { console.log('[AI] deadline already exhausted, skipping chain'); return null; }
@@ -357,13 +364,6 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   const chainAbort = new AbortController();
   setTimeout(() => chainAbort.abort(), Math.max(0, remain()));
   const chainSignal = chainAbort.signal;
-  // v6.1.30 root cause (Dec 8 + Dec 9 + Dec 10, again Dec 11 13:00
-  // attempt 1): caps 15+25+18 = 58s against a 60s attempt meant Gemini
-  // 3.6, Gemma and openrouter/free NEVER got a real chance — the admin
-  // notice listed exactly three failures because steps 5-6 never ran.
-  // Now every step's cap leaves a reserve for the steps after it, so the
-  // whole chain fits one attempt: 12+16+10+7+9+7 = 61 ≈ 60, and a fast
-  // 503 hands its unused seconds to the later steps via remain().
   const stepCap = (cap, reserve) => Math.max(2000, Math.min(cap, remain() - reserve));
   // v6.1.31: the cap must bound the BODY read too. fetchWithTimeout clears
   // its internal timer when headers arrive, so a provider that sends
@@ -387,42 +387,54 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     return result;
   };
 
-  // STEP 1: Gemini 3.5 Flash-Lite direct — Google's own API, first.
-  // v6.1.26: the flagship passes its validator (opts.validateDraft), so a
-  // truncated draft is completed in place instead of ending the chain.
-  const geminiCap = stepCap(12000, 49000);
-  let text = skip.has('Gemini') ? null : await tryGeminiDirect(env, prompt, GEMINI_URL, 'gemini-3.5-flash-lite', raw, { timeoutMs: geminiCap, validateDraft: opts.validateDraft, deadline, signal: stepSignal(geminiCap) });
-  if (text) return await geminiResult(text);
+  const totalMs = remain();
+  const fallbackReserve = Math.min(20000, Math.max(0, totalMs * 0.35));
+  const waits = opts?.geminiWaitsMs || [4000, 12000];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const callGemini = async (p, url, name, label, extra = {}) => {
+    const cap = Math.max(2000, Math.min(18000, remain() - fallbackReserve));
+    return await tryGeminiDirect(env, p, url, name, raw, { timeoutMs: cap, validateDraft: opts.validateDraft, deadline, signal: stepSignal(cap), label, ...extra });
+  };
 
-  // STEP 2: Workers AI Qwen3.8 27B — same platform, cannot geo-block.
-  // v6.1.30: 16s cap + 1200 max_tokens (was 25s/2048). It timed out at
-  // BOTH 15s and 25s on flagship prompts — a 27B reasoning model does not
-  // finish this prompt in any cap the 60s attempt can afford, so the cap
-  // now bounds the damage and the reserve keeps steps 4-6 alive. Shorter
-  // prompts (daily/flash) still get a real chance inside 16s.
-  const wai = !skip.has('Workers AI') && remain() > 3000 ? await tryWorkersAI(env, prompt, raw, stepCap(16000, 33000), { validateDraft: opts.validateDraft, deadline }) : null;
-  if (wai) return await accept(wai, 'Workers AI');
-
-  // STEP 3: Groq Llama 3.3 70B — separate infra, ~280 tok/s.
-  const groqCap = stepCap(10000, 33000);
-  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
-  if (groq) return await accept(groq, 'Groq');
-
-  // STEP 4: OpenRouter Nemotron Ultra (reasoning tamed: low effort, 8192 cap).
-  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [10000], 23000);
-  if (orNemotron) return orNemotron;
-
-  // STEP 5: Gemini 3.6 Flash — skipped instantly while geo-blocked.
-  if (!skip.has('Gemini') && remain() > 4000) {
-    const fbCap = stepCap(7000, 16000);
-    text = await tryGeminiDirect(env, prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', raw, { timeoutMs: fbCap, thinkingLevel: 'low', validateDraft: opts.validateDraft, deadline, signal: stepSignal(fbCap) });
-    if (text) return await geminiResult(text);
+  if (!skip.has('Gemini')) {
+    let p = prompt, transientRetries = 0, repairs = 0;
+    for (let call = 1; call <= 4; call++) {
+      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `gemini-3.5-flash-lite #${call}`);
+      if (text) return await geminiResult(text);
+      const outcome = lastGeminiOutcome;
+      if (outcome?.kind === 'transient' && transientRetries < waits.length) {
+        const wait = waits[transientRetries++];
+        if (remain() <= fallbackReserve + wait + 5000) break;
+        await sleep(wait);
+        continue;
+      }
+      if (outcome?.kind === 'invalid' && repairs < 2 && remain() > fallbackReserve + 5000) {
+        repairs++;
+        p = buildRepairPrompt(prompt, outcome);
+        continue;
+      }
+      break;
+    }
+    // A different Google model can have capacity when Flash-Lite does not;
+    // it comes before any external fallback, and also gets one repair.
+    if (remain() > fallbackReserve + 3000 && Date.now() >= geminiGeoBlockedUntil) {
+      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'gemini-3.6-flash', { thinkingLevel: 'low' });
+      if (!text && lastGeminiOutcome?.kind === 'invalid' && remain() > fallbackReserve + 5000) {
+        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'gemini-3.6-flash repair', { thinkingLevel: 'low' });
+      }
+      if (text) return await geminiResult(text);
+    }
   }
 
-  // STEP 6: OpenRouter final net — Gemma 4 31B, then the free auto-router.
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000, 7000], 0);
+  // Emergency net only, inside the reserve: Groq (when keyed), Nemotron,
+  // Gemma, free router. Per-step signals bound stalled bodies (v6.1.31).
+  const groqCap = stepCap(8000, 12000);
+  const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
+  if (groq) return await accept(groq, 'Groq');
+  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000], 11000);
+  if (orNemotron) return orNemotron;
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [7000, 5000], 0);
   if (orFree) return orFree;
-
   console.log('[AI] All AI sources failed');
   return null;
 }
@@ -440,46 +452,7 @@ function extractChatText(data) {
   return { text: text && text.trim() ? text : null, error: null, finish: data?.choices?.[0]?.finish_reason || null };
 }
 
-const WAI_MODEL = '@cf/qwen/qwen3.8-27b';
 const GROQ_MODEL = 'llama-3.3-70b-versatile';
-
-// Cloudflare Workers AI runs on the same platform as the Worker itself:
-// it cannot be geo-blocked or capacity-starved the way external APIs are,
-// which makes it the chain's reliability anchor. Active only when the AI
-// binding exists (dashboard step); silently skipped until then.
-async function tryWorkersAI(env, prompt, raw, timeoutMs, opts = {}) {
-  if (!env.AI) return null;
-  try {
-    console.log('[AI] Trying Workers AI: Qwen3.8 27B...');
-    const data = await Promise.race([
-      env.AI.run(WAI_MODEL, { messages: [{ role: 'user', content: `/no_think\n${prompt}` }], max_tokens: 1200, temperature: 0.3 }),
-      new Promise((_, rej) => setTimeout(() => rej(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs)),
-    ]);
-    const text = data?.response ?? data?.result?.response ?? null;
-    if (raw ? isRawDraftUsable(text) : isValidAIResponse(text)) {
-      if (raw && opts.validateDraft) {
-        const done = await finishDraft('workers-ai', text, opts.validateDraft, async () => {
-          const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
-          if (remain < 3000) return null;
-          return await tryWorkersAI(env, buildCompletionPrompt(prompt, text), true, Math.min(12000, remain), {});
-        }, 'Workers AI');
-        if (done) {
-          console.log('[AI] Workers AI SUCCESS (raw, validated), length:', done.length);
-          return done;
-        }
-        return null;
-      }
-      console.log('[AI] Workers AI SUCCESS, length:', text.length);
-      return text;
-    }
-    noteAIFailure(`workers-ai: invalid response (${aiValidationReason(text)})`);
-    return null;
-  } catch (e) {
-    console.error('[AI] workers-ai fail:', e.message);
-    noteAIFailure(`workers-ai: ${shortErr(e.message)}`);
-    return null;
-  }
-}
 
 // Groq (OpenAI-shaped, separate infra, very fast). Active only when the
 // GROQ_API_KEY secret exists; silently skipped until then.
@@ -539,7 +512,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
   for (let mi = 0; mi < models.length; mi++) {
     const model = models[mi];
     const remaining = deadline - Date.now();
-    if (remaining < 3000) { console.log('[AI] Global AI deadline reached, stopping chain'); break; }
+    if (remaining < 1500) { console.log('[AI] Global AI deadline reached, stopping chain'); break; }
     if (skipSources.has(getShortModelName(model))) {
       console.log(`[AI] ${model} skipped: produced the rejected draft`);
       noteAIFailure(`openrouter ${getShortModelName(model)}: skipped (produced the rejected draft)`);

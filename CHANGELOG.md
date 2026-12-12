@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.32] — 2026-12-12
+
+### Fixed — Gemini finishes the job; fallbacks are emergency-only
+
+Owner review of seven recent failure notices showed the old chain was the problem: one Gemini 503 or invalid draft immediately spent the slot on Workers AI Qwen3.8-27B (live timeouts at 15s/16s/25s) and slow free OpenRouter models, while an invalid Gemini draft could even ban Gemini from the flagship retry. Gemini 3.5 Flash-Lite now gets spaced retries for 429/5xx/timeout capacity failures and up to two targeted repairs carrying the exact validator errors and rejected draft; Gemini 3.6 follows with one repair. Only then does a reserved emergency net (Groq when keyed, Nemotron, Gemma, free router) run. Workers AI is removed from the critical path, 429 no longer trips a five-minute circuit, output caps match the products (2048 raw / 4096 legacy), per-step body-stall signals and strict grounding/structure validation stay, and failure notices label every Gemini call. Cron patterns unchanged.
+
 ## [6.1.31] — 2026-12-11
 
 ### Fixed — per-step caps now bound the body read, reserves actually hold

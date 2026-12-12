@@ -709,7 +709,7 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
     assert.ok(notify.text.includes('<b>AI analysis failed</b> — no post was sent to the channel.'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
     assert.ok(notify.text.includes('• gemini-3.6-flash: circuit open'), notify.text);
-    assert.ok(notify.text.includes('• gemini-3.5-flash-lite: invalid response (too short'), notify.text);
+    assert.ok(notify.text.includes('• gemini-3.5-flash-lite #1: invalid response (too short'), notify.text);
     assert.ok(notify.text.includes('openrouter') && notify.text.includes('HTTP 500'), notify.text);
     assert.ok(!tg.some((b) => String(b.chat_id) === '-100123'), 'channel stays silent');
     assert.ok(getLastAIFailureReasons().length >= 5, 'one reason per failed attempt: lite, nemotron, 3.6, gemma, free');
@@ -920,7 +920,7 @@ test('v6.1.6 AI chain: cross-infrastructure, geo-aware, dead models removed', as
   assert.ok(cfg.GROQ_URL.includes('api.groq.com'));
   const aiSrc = (await import('node:fs')).readFileSync(new URL('../src/ai.js', import.meta.url), 'utf8');
   for (const dead of ['gemini-2.5-flash', 'thinkingmachines/inkling:free', 'GEMINI_FALLBACK_URL_2']) assert.ok(!aiSrc.includes(dead), `dead reference still in ai.js: ${dead}`);
-  assert.ok(aiSrc.includes('@cf/qwen/qwen3.8-27b'), 'Workers AI step present');
+  assert.ok(!aiSrc.includes('@cf/qwen/qwen3.8-27b'), 'v6.1.32: known-timeout Workers AI out of the critical path');
   assert.ok(aiSrc.includes('llama-3.3-70b-versatile'), 'Groq step present');
   assert.ok(aiSrc.includes('nvidia/nemotron-3-ultra-550b-a55b:free') && aiSrc.includes('google/gemma-4-31b-it:free') && aiSrc.includes('90000'), 'OR steps + global deadline present');
   assert.ok(aiSrc.includes('geminiGeoBlockedUntil'), 'geo-block memo present');
@@ -980,16 +980,16 @@ test('v6.1.18 chain: Gemini direct answers first - Google API is the primary', a
   } finally { globalThis.fetch = realFetch; }
 });
 
-test('v6.1.18 chain: Workers AI anchors when Gemini has no key', async () => {
+test('v6.1.32 chain: emergency OpenRouter when Gemini has no key, Workers AI never runs', async () => {
   const { getAIAnalysis } = await import('../src/ai.js');
   const realFetch = globalThis.fetch;
-  let fetchCalls = 0;
-  globalThis.fetch = async () => { fetchCalls++; throw new Error('no HTTP expected'); };
+  let aiRuns = 0;
+  globalThis.fetch = async () => httpRes(200, { choices: [{ message: { content: AI_OK }, finish_reason: 'stop' }] });
   try {
-    const env = { ALERTS_KV: kvStub(), OPENROUTER_API_KEY: 'o', AI: { run: async () => ({ response: AI_OK }) } };
+    const env = { ALERTS_KV: kvStub(), OPENROUTER_API_KEY: 'o', AI: { run: async () => { aiRuns++; return { response: AI_OK }; } } };
     const r = await getAIAnalysis(env, 'test prompt');
-    assert.ok(r && r.source === 'Workers AI');
-    assert.equal(fetchCalls, 0);
+    assert.ok(r && r.source === 'Nemotron');
+    assert.equal(aiRuns, 0);
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -1703,11 +1703,11 @@ test('v6.1.23 chain: an explicit future deadline still serves the chain normally
   // Gemini cannot be used here: earlier tests memo its geo-block for 30 min
   // in this process, so Workers AI anchors instead — same as the v6.1.18
   // anchor test, plus the explicit deadline.
-  globalThis.fetch = async () => { throw new Error('no HTTP expected'); };
+  globalThis.fetch = async () => httpRes(200, { choices: [{ message: { content: AI_OK }, finish_reason: 'stop' }] });
   try {
     const env = { ALERTS_KV: kvStub(), OPENROUTER_API_KEY: 'o', AI: { run: async () => ({ response: AI_OK }) } };
     const r = await getAIAnalysis(env, 'test prompt', { deadline: Date.now() + 120000 });
-    assert.ok(r && r.source === 'Workers AI', JSON.stringify(r));
+    assert.ok(r && r.source === 'Nemotron', JSON.stringify(r));
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -2032,7 +2032,7 @@ test('v6.1.26 flagship: Gemini 503 + Workers AI timeout + truncated Nemotron dra
     assert.ok(att && att.ok === true, 'attempt record is success');
     assert.equal(att.attempt, 1, 'the post came from attempt 1 — no retry needed');
     const reasons = getLastAIFailureReasons().join(' ');
-    assert.ok(reasons.includes('503') && reasons.includes('Timeout after 15000ms'), 'the attempt-1 provider failures stay in the diagnostics');
+    assert.ok(reasons.includes('503') && !reasons.includes('workers-ai'), 'Gemini retries stay in diagnostics; Workers AI never runs');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -2289,7 +2289,7 @@ test('v6.1.30 chain: Gemini 503 + Nemotron down still reaches Gemma in ONE attem
   };
   try {
     const env = { ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' };
-    const r = await getAIAnalysis(env, 'prompt', { raw: true, deadline: Date.now() + 60000 });
+    const r = await getAIAnalysis(env, 'prompt', { raw: true, deadline: Date.now() + 60000, geminiWaitsMs: [1, 1] });
     assert.ok(r && r.source === 'Gemma', JSON.stringify(r && r.source));
     assert.deepEqual(calls.filter((c) => c !== 'gemini').length, 2, 'Nemotron then Gemma both tried');
     const failed = getLastAIFailedSources();
@@ -2320,8 +2320,70 @@ test('v6.1.31 chain: a Nemotron body that stalls after headers is cut at its cap
   try {
     const env = { ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' };
     const t0 = Date.now();
-    const r = await getAIAnalysis(env, 'prompt', { raw: true, deadline: Date.now() + 9000 });
+    const r = await getAIAnalysis(env, 'prompt', { raw: true, deadline: Date.now() + 9000, geminiWaitsMs: [1, 1] });
     assert.ok(r && r.source === 'Gemma', JSON.stringify(r && r.source));
     assert.ok(Date.now() - t0 < 8000, 'chain did not burn the whole deadline on the stalled body');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.32 Gemini-first: 503 retries Google, invalid drafts get exact repair, fallback is last', async () => {
+  const { getAIAnalysis, validateFlagship, getLastAIFailureReasons, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock();
+  const s = v6State();
+  const validateDraft = (text) => { const v = validateFlagship(text, s); return { ok: v.ok, truncated: false, errors: v.errors }; };
+  const realFetch = globalThis.fetch;
+  const run = async (handler, opts = {}) => {
+    const calls = []; let aiRuns = 0;
+    globalThis.fetch = async (url, options = {}) => handler(String(url), options, calls);
+    const env = { ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o', AI: { run: async () => { aiRuns++; return { response: AI_OK }; } } };
+    const r = await getAIAnalysis(env, 'prompt', { raw: true, validateDraft, deadline: Date.now() + 60000, geminiWaitsMs: [1, 1], ...opts });
+    return { r, calls, aiRuns };
+  };
+  try {
+    // 503 then success: no external provider, no Workers AI.
+    let n = 0;
+    let x = await run((u, o, calls) => { calls.push(u); if (u.includes('generativelanguage')) return ++n === 1 ? httpRes(503, { error: { message: 'high demand' } }) : geminiRes(flagshipDraft); throw new Error('fallback reached'); });
+    assert.equal(x.r.source, 'Gemini'); assert.equal(x.aiRuns, 0); assert.ok(getLastAIFailureReasons()[0].includes('#1'));
+    // Missing سناریو, then a repair carrying the exact validator error.
+    const missing = flagshipDraft.split('\n').filter((l) => !l.startsWith('سناریو:')).join('\n'); n = 0; let repair = '';
+    x = await run((u, o) => { n++; if (n === 2) repair = JSON.parse(o.body).contents[0].parts[0].text; return geminiRes(n === 1 ? missing : flagshipDraft); });
+    assert.equal(x.r.source, 'Gemini'); assert.ok(repair.includes('persian summary missing field سناریو') && repair.includes('REJECTED RESPONSE'));
+    // Too-short/no-Persian and ungrounded drafts are repaired, never accepted as-is.
+    n = 0;
+    x = await run(() => geminiRes(++n === 1 ? 'x'.repeat(68) : flagshipDraft));
+    assert.equal(x.r.source, 'Gemini');
+    const bad = flagshipDraft.replace('$76,800–$81,500 invalidates', '$64,250 invalidates'); n = 0; repair = '';
+    x = await run((u, o) => { n++; if (n === 2) repair = JSON.parse(o.body).contents[0].parts[0].text; return geminiRes(n === 1 ? bad : flagshipDraft); });
+    assert.equal(x.r.source, 'Gemini'); assert.ok(repair.includes('ungrounded numbers'));
+    // Persistent ungrounded output still rejects when the emergency net is down.
+    x = await run((u) => u.includes('generativelanguage') ? geminiRes(bad) : httpRes(503, { error: { message: 'down' } }));
+    assert.equal(x.r, null);
+    // Emergency OpenRouter only after Flash-Lite retries + Gemini 3.6.
+    const order = [];
+    x = await run((u, o) => {
+      if (u.includes('gemini-3.5')) { order.push('lite'); return httpRes(503, { error: { message: 'high demand' } }); }
+      if (u.includes('gemini-3.6')) { order.push('3.6'); return httpRes(503, { error: { message: 'high demand' } }); }
+      order.push('or'); return httpRes(200, { choices: [{ message: { content: flagshipDraft }, finish_reason: 'stop' }] });
+    });
+    assert.deepEqual(order, ['lite', 'lite', 'lite', '3.6', 'or']); assert.equal(x.aiRuns, 0);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.32 Gemini body stall is cut by its step signal and reserve still serves fallback', async () => {
+  const { getAIAnalysis, __resetGeminiGeoBlock } = await import('../src/ai.js');
+  __resetGeminiGeoBlock();
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    if (String(url).includes('generativelanguage')) {
+      const signal = options.signal;
+      return { ok: true, status: 200, text: async () => '', json: async () => { await new Promise((_, rej) => signal.addEventListener('abort', () => rej(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true })); } };
+    }
+    return httpRes(200, { choices: [{ message: { content: flagshipE2EDraft }, finish_reason: 'stop' }] });
+  };
+  try {
+    const t0 = Date.now();
+    const r = await getAIAnalysis({ ALERTS_KV: kvStub(), GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' }, 'prompt', { raw: true, deadline: Date.now() + 6000, geminiWaitsMs: [1, 1] });
+    assert.ok(r && r.source === 'Nemotron', JSON.stringify(r));
+    assert.ok(Date.now() - t0 < 6500);
   } finally { globalThis.fetch = realFetch; }
 });
