@@ -5,12 +5,13 @@
 
 - Channel: https://t.me/TradeAgentIV
 - Our hub: https://t.me/ILIVIR3
+- Worker: https://tradeagentiv.iliv007.workers.dev
 
 ![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-F69652?style=flat-square&logo=cloudflare&logoColor=white)
 ![Telegram Bot](https://img.shields.io/badge/Telegram-2CA5E0?style=flat-square&logo=telegram&logoColor=white)
 ![AI Models](https://img.shields.io/badge/AI-Gemini%20%7C%20OpenRouter-blueviolet?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
-![Version](https://img.shields.io/badge/Version-6.1.33-orange?style=flat-square)
+![Version](https://img.shields.io/badge/Version-6.1.34-orange?style=flat-square)
 
 ---
 
@@ -29,7 +30,7 @@
 | 📊 Market Snapshot | every 30 min | 32 coins in 3 tiers, BTC dominance + Fear & Greed context line, best/weakest of the day, Tehran time |
 | 🧠 AI Market Intelligence | every 8 h (bundle) | Full English analysis + dense Persian summary, emotion-aware; preceded by a sticker, followed by F&G and Futures |
 | 🧠 Fear & Greed | bundle + on demand | Visual bar, signal interpretation, yesterday's value and delta |
-| ⚡ Futures | bundle + on demand | Funding / open interest / long-short for BTC, ETH, SOL, XRP, HYPE, DOGE, with OI change vs the last snapshot |
+| ⚡ Futures | bundle + on demand | CoinGecko derivatives funding / open interest for BTC, ETH, SOL, XRP, HYPE, DOGE, with OI change vs the last snapshot |
 | 🚀 Top Movers | 09:00 / 15:00 / 21:00 | Top gainers/losers across the **whole Binance USDT market** (volume-filtered); tracked coins are ⭐-marked |
 | 🚨 Move Alerts | on threshold cross | Fires when a tracked coin's 24h move crosses ±5% (BTC/ETH) or ±7% (SOL) |
 

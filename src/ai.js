@@ -82,6 +82,33 @@ let geminiGeoBlockedUntil = 0;
 // draft (repair it with the exact validator errors) from a hard stop.
 let lastGeminiOutcome = null;
 let lastAIRun = null;
+let lastWinningCall = null;
+function beginAICall(provider, model, mode = 'initial') {
+  lastAIRun ||= { startedTs: Date.now(), deadline: null, fallbackRan: false, calls: [] };
+  lastAIRun.calls ||= [];
+  const call = { provider, model, mode, startedTs: Date.now(), finishedTs: null, durationMs: null, outcome: 'running', detail: '', errors: [] };
+  lastAIRun.calls.push(call);
+  return call;
+}
+function finishAICall(call, outcome, detail = '', errors = []) {
+  if (!call) return call;
+  call.finishedTs = Date.now(); call.durationMs = call.finishedTs - call.startedTs;
+  call.outcome = outcome; call.detail = safeReportText(detail, 240);
+  call.errors = (errors || []).map((e) => safeReportText(e, 240));
+  // A completion is only a subcall: its parent wins iff the joined draft validates.
+  if (outcome === 'success' && call.mode !== 'completion') lastWinningCall = call;
+  return call;
+}
+const copyCall = (c) => c ? { ...c, errors: [...(c.errors || [])] } : null;
+const withAICalls = (result) => ({ ...result, calls: (lastAIRun?.calls || []).map(copyCall), winningCall: copyCall(lastWinningCall) });
+function checkDraft(text, validateDraft, label, source, note) {
+  if (!validateDraft) return true;
+  const v = validateDraft(text);
+  if (v.ok) return true;
+  lastAIValidation = { errors: v.errors || [], draft: text, truncated: !!v.truncated, source };
+  note(`${label}: invalid draft (${(v.errors || [])[0] || 'validation failed'})`);
+  return false;
+}
 // Test-only: drop the geo-block memo. It is module-level and lives for the
 // whole test process — without this, a test that needs Gemini after the
 // geo-block test would be skipped for 30 minutes of process time.
@@ -104,7 +131,7 @@ function noteAIFailure(line, callStartedTs = null) {
 }
 function getLastAIFailureReasons() { return [...lastAIFailureReasons]; }
 function getLastAIRunDiagnostics() {
-  return lastAIRun ? { ...lastAIRun, finishedTs: Date.now(), reasons: [...lastAIFailureReasons], validation: lastAIValidation } : null;
+  return lastAIRun ? { ...lastAIRun, calls: (lastAIRun.calls || []).map(copyCall), winningCall: copyCall(lastWinningCall), finishedTs: Date.now(), reasons: [...lastAIFailureReasons], validation: lastAIValidation } : null;
 }
 function aiDiagnosticsDetails(diag, label = 'AI', { includeDraft = true } = {}) {
   if (!diag) return [];
@@ -242,22 +269,23 @@ function isValidAIResponse(text) {
 
 async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = {}) {
   const label = opts.label || name;
-  const callStartedTs = Date.now();
+  const call = beginAICall('Google', name, opts.mode || 'initial');
+  const callStartedTs = call.startedTs;
   const note = (line) => noteAIFailure(line, callStartedTs);
   lastGeminiOutcome = null;
   if (!env.GEMINI_API_KEY) {
     console.log(`[AI] ${name} skipped: No GEMINI_API_KEY`);
-    note(`${label}: no key`); lastGeminiOutcome = { kind: 'hard' };
+    note(`${label}: no key`); lastGeminiOutcome = { kind: 'hard' }; finishAICall(call, 'skipped', 'no key');
     return null;
   }
   if (Date.now() < geminiGeoBlockedUntil) {
     console.log(`[AI] ${name} skipped: Gemini geo-blocked from this location`);
-    note(`${label}: skipped (Gemini geo-blocked)`); lastGeminiOutcome = { kind: 'hard' };
+    note(`${label}: skipped (Gemini geo-blocked)`); lastGeminiOutcome = { kind: 'hard' }; finishAICall(call, 'skipped', 'geo-blocked');
     return null;
   }
   if (await isCircuitOpen(env, name)) {
     console.log(`[AI] ${name} circuit OPEN, skipping`);
-    note(`${label}: circuit open`); lastGeminiOutcome = { kind: 'hard' };
+    note(`${label}: circuit open`); lastGeminiOutcome = { kind: 'hard' }; finishAICall(call, 'skipped', 'circuit open');
     return null;
   }
   try {
@@ -299,18 +327,21 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
           const done = await finishDraft(label, text, opts.validateDraft, async () => {
             const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
             if (remain < 3000) return null;
-            return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}), ...(opts.signal ? { signal: opts.signal } : {}), label: `${label} completion` });
+            return await tryGeminiDirect(env, buildCompletionPrompt(prompt, text), modelUrl, name, true, { timeoutMs: Math.min(12000, remain), ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}), ...(opts.signal ? { signal: opts.signal } : {}), label: `${label} completion`, mode: 'completion' });
           }, 'Gemini', note);
           if (done) {
             console.log(`[AI] ${name} SUCCESS (raw, validated), length:`, done.length);
             await closeCircuit(env, name);
+            finishAICall(call, 'success', `${done.length} chars`);
             return done;
           }
           lastGeminiOutcome = { kind: 'invalid', errors: lastAIValidation?.errors || [], draft: lastAIValidation?.draft || text };
+          finishAICall(call, 'invalid', 'validation failed', lastGeminiOutcome.errors);
           return null;
         }
         console.log(`[AI] ${name} SUCCESS (raw), length:`, text.length);
         await closeCircuit(env, name);
+        finishAICall(call, 'success', `${text.trim().length} chars`);
         return text.trim();
       }
       console.log(`[AI] ${name} returned empty text`);
@@ -318,12 +349,19 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       note(`${label}: invalid response (${reason})`);
       lastAIValidation = { errors: [reason], draft: text || null, truncated: false, source: 'Gemini' };
       lastGeminiOutcome = { kind: 'invalid', errors: [reason], draft: text || null };
+      finishAICall(call, 'invalid', reason, [reason]);
       return null;
     }
 
     if (isValidAIResponse(text)) {
+      if (!checkDraft(text, opts.validateDraft, label, 'Gemini', note)) {
+        lastGeminiOutcome = { kind: 'invalid', errors: lastAIValidation?.errors || [], draft: text };
+        finishAICall(call, 'invalid', 'validation failed', lastGeminiOutcome.errors);
+        return null;
+      }
       console.log(`[AI] ${name} SUCCESS, length:`, text.length);
       await closeCircuit(env, name);
+      finishAICall(call, 'success', `${text.trim().length} chars`);
       return cleanMarkdown(text.trim());
     }
 
@@ -333,6 +371,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
     note(`${label}: invalid response (${reason})`);
     lastAIValidation = { errors: [reason], draft: text || null, truncated: finishReason === 'MAX_TOKENS', source: 'Gemini' };
     lastGeminiOutcome = { kind: 'invalid', errors: [reason], draft: text || null };
+    finishAICall(call, 'invalid', reason, [reason]);
     return null;
   } catch (e) {
     console.error(`[AI] ${name} fail:`, e.message);
@@ -347,6 +386,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       // guaranteeing the slot could not recover through Gemini.
       lastGeminiOutcome = { kind: /HTTP (429|500|502|503|504)|timeout|aborted|fetch failed/i.test(e.message) ? 'transient' : 'hard' };
     }
+    finishAICall(call, 'error', shortErr(e.message), [shortErr(e.message)]);
     return null;
   }
 }
@@ -356,7 +396,8 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   lastAIFailedSources = new Set();
   lastAITimedOutSources = new Set();
   lastAIValidation = null;
-  lastAIRun = { startedTs: Date.now(), deadline: null, fallbackRan: false };
+  lastAIRun = { startedTs: Date.now(), deadline: null, fallbackRan: false, calls: [] };
+  lastWinningCall = null;
   // Raw mode (v6 flagship/flash): no legacy format gate — the caller's own
   // validator judges the draft — and the legacy cache is neither read nor
   // written, so raw drafts never enter or are served from it.
@@ -372,9 +413,9 @@ async function getAIAnalysis(env, prompt, opts = {}) {
 
   if (!raw) {
     const cached = await getAICache(env, promptHash);
-    if (cached) {
+    if (cached && (!opts.validateDraft || opts.validateDraft(cached.text || '').ok)) {
       console.log('[AI] Cache hit for hash:', promptHash);
-      return cached;
+      return withAICalls(cached);
     }
   }
 
@@ -395,11 +436,10 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // 13:00 attempt 1 ran ~115s against a 55s deadline and the retry never
   // opened — a step that ignores its own timeout must not stall the chain.
   // One AbortController bounds every fetch in this chain; it fires at the
-  // deadline and each step's fetch aborts (body included). The timer is
-  // intentionally never cleared: it fires at most once and aborting a
-  // finished controller is a no-op.
+  // deadline and each step's fetch aborts (body included).
   const chainAbort = new AbortController();
-  setTimeout(() => chainAbort.abort(), Math.max(0, remain()));
+  const chainTimer = setTimeout(() => chainAbort.abort(), Math.max(0, remain()));
+  const doneChain = (x) => { clearTimeout(chainTimer); return x; };
   const chainSignal = chainAbort.signal;
   const stepCap = (cap, reserve) => Math.max(2000, Math.min(cap, remain() - reserve));
   // v6.1.31: the cap must bound the BODY read too. fetchWithTimeout clears
@@ -414,14 +454,14 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     if (!raw) await setAICache(env, promptHash, result);
     await setConfig(env, 'last_ai_provider', 'Gemini');
     await setConfig(env, 'last_ai_time', fmt.time());
-    return result;
+    return doneChain(withAICalls(result));
   };
   const accept = async (t, source) => {
     const result = { text: raw ? t.trim() : cleanMarkdown(t.trim()), source };
     if (!raw) await setAICache(env, promptHash, result);
     await setConfig(env, 'last_ai_provider', source);
     await setConfig(env, 'last_ai_time', fmt.time());
-    return result;
+    return doneChain(withAICalls(result));
   };
 
   const totalMs = remain();
@@ -433,10 +473,11 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     return await tryGeminiDirect(env, p, url, name, raw, { timeoutMs: cap, validateDraft: opts.validateDraft, deadline, signal: stepSignal(cap), label, ...extra });
   };
 
+  if (skip.has('Gemini')) finishAICall(beginAICall('Google', 'gemini-3.5-flash-lite'), 'skipped', 'skipSources');
   if (!skip.has('Gemini')) {
     let p = prompt, transientRetries = 0, repairs = 0, mode = 'initial';
     for (let call = 1; call <= 4; call++) {
-      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `Google gemini-3.5-flash-lite #${call} ${mode}`);
+      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `Google gemini-3.5-flash-lite #${call} ${mode}`, { mode });
       if (text) return await geminiResult(text);
       const outcome = lastGeminiOutcome;
       if (outcome?.kind === 'transient' && transientRetries < waits.length) {
@@ -457,26 +498,29 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     // A different Google model can have capacity when Flash-Lite does not;
     // it comes before any external fallback, and also gets one repair.
     if (remain() > fallbackReserve + 3000 && Date.now() >= geminiGeoBlockedUntil) {
-      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low' });
+      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low', mode: 'initial' });
       if (!text && lastGeminiOutcome?.kind === 'invalid' && remain() > fallbackReserve + 5000) {
-        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low' });
+        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low', mode: 'repair 1' });
       }
       if (text) return await geminiResult(text);
-    }
+    } else finishAICall(beginAICall('Google', 'gemini-3.6-flash'), 'skipped', Date.now() < geminiGeoBlockedUntil ? 'geo-blocked' : 'budget reserve');
   }
 
   lastAIRun.fallbackRan = true;
   // Emergency net only, inside the reserve: Groq (when keyed), Nemotron,
   // Gemma, free router. Per-step signals bound stalled bodies (v6.1.31).
   const groqCap = stepCap(8000, 12000);
+  if (skip.has('Groq')) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'skipSources');
+  else if (remain() <= 3000) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'deadline');
   const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
   if (groq) return await accept(groq, 'Groq');
   const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000], 11000);
-  if (orNemotron) return orNemotron;
+  if (orNemotron) return doneChain(orNemotron);
   const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [7000, 5000], 0);
-  if (orFree) return orFree;
+  if (orFree) return doneChain(orFree);
   console.log('[AI] All AI sources failed');
-  return null;
+  lastWinningCall = null; // nothing was accepted, so diagnostics name no winner
+  return doneChain(null);
 }
 
 // One extraction for every OpenAI-shaped API (OpenRouter, Groq): content
@@ -497,9 +541,10 @@ const GROQ_MODEL = 'llama-3.3-70b-versatile';
 // Groq (OpenAI-shaped, separate infra, very fast). Active only when the
 // GROQ_API_KEY secret exists; silently skipped until then.
 async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
-  const callStartedTs = Date.now();
+  const call = beginAICall('Groq', GROQ_MODEL, opts.mode || 'initial');
+  const callStartedTs = call.startedTs;
   const note = (line) => noteAIFailure(line, callStartedTs);
-  if (!env.GROQ_API_KEY) { note('emergency Groq llama-3.3-70b-versatile: skipped (no key)'); return null; }
+  if (!env.GROQ_API_KEY) { note('emergency Groq llama-3.3-70b-versatile: skipped (no key)'); finishAICall(call, 'skipped', 'no key'); return null; }
   try {
     console.log('[AI] Trying Groq: Llama 3.3 70B...');
     const res = await fetchWithTimeout(GROQ_URL, {
@@ -523,45 +568,54 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
         const done = await finishDraft('emergency Groq llama-3.3-70b-versatile', text, opts.validateDraft, async () => {
           const remain = opts.deadline ? opts.deadline - Date.now() : 12000;
           if (remain < 3000) return null;
-          return await tryGroq(env, buildCompletionPrompt(prompt, text), true, Math.min(12000, remain), { ...(opts.signal ? { signal: opts.signal } : {}) });
+          return await tryGroq(env, buildCompletionPrompt(prompt, text), true, Math.min(12000, remain), { ...(opts.signal ? { signal: opts.signal } : {}), mode: 'completion' });
         }, 'Groq', note);
         if (done) {
           console.log('[AI] Groq SUCCESS (raw, validated), length:', done.length);
+          finishAICall(call, 'success', `${done.length} chars`);
           return done;
         }
+        finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []);
         return null;
       }
+      if (!checkDraft(text, opts.validateDraft, 'emergency Groq llama-3.3-70b-versatile', 'Groq', note)) { finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []); return null; }
       console.log('[AI] Groq SUCCESS, length:', text.length);
+      finishAICall(call, 'success', `${text.length} chars`);
       return text;
     }
     lastAIValidation = { errors: [finish === 'length' ? 'truncated' : aiValidationReason(text)], draft: text || null, truncated: finish === 'length', source: 'Groq' };
     note(`emergency Groq llama-3.3-70b-versatile: invalid response (${finish === 'length' ? 'truncated' : aiValidationReason(text)})`);
+    finishAICall(call, 'invalid', lastAIValidation.errors[0], lastAIValidation.errors);
     return null;
   } catch (e) {
     console.error('[AI] groq fail:', e.message);
     note(`emergency Groq llama-3.3-70b-versatile: ${shortErr(e.message)}`);
+    finishAICall(call, 'error', shortErr(e.message), [shortErr(e.message)]);
     return null;
   }
 }
 
-async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveAfterMs = 0) {
+async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveAfterMs = 0, mode = 'initial') {
   console.log('[AI] Trying OpenRouter FREE models...');
   if (!env.OPENROUTER_API_KEY) {
     console.log('[AI] No OpenRouter key, giving up');
     noteAIFailure('emergency OpenRouter: no key', Date.now());
+    for (const model of models) finishAICall(beginAICall('OpenRouter', model, mode), 'skipped', 'no key');
     return null;
   }
 
   for (let mi = 0; mi < models.length; mi++) {
     const model = models[mi];
-    const callStartedTs = Date.now();
+    const call = beginAICall('OpenRouter', model, mode);
+    const callStartedTs = call.startedTs;
     const note = (line) => noteAIFailure(line, callStartedTs);
     const label = `emergency OpenRouter ${getShortModelName(model)} (${model})`;
     const remaining = deadline - Date.now();
-    if (remaining < 1500) { console.log('[AI] Global AI deadline reached, stopping chain'); break; }
+    if (remaining < 1500) { console.log('[AI] Global AI deadline reached, stopping chain'); finishAICall(call, 'skipped', 'deadline'); for (const m of models.slice(mi + 1)) finishAICall(beginAICall('OpenRouter', m, mode), 'skipped', 'deadline'); break; }
     if (skipSources.has(getShortModelName(model))) {
       console.log(`[AI] ${model} skipped: produced the rejected draft`);
       note(`${label}: skipped (produced the rejected draft)`);
+      finishAICall(call, 'skipped', 'produced the rejected draft');
       continue;
     }
     // v6.1.31: reserve = caps of the models after this one PLUS the
@@ -596,6 +650,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
         const errText = await res.text().catch(() => '');
         console.log(`[AI] ${model} HTTP ${res.status}: ${errText.slice(0, 200)}`);
         note(`${label}: ${httpError(res.status, errText)}`);
+        finishAICall(call, 'error', httpError(res.status, errText), [httpError(res.status, errText)]);
         if (res.status === 429 && deadline - Date.now() > 12000) {
           console.log(`[AI] ${model} rate limited - waiting 3s before next model...`);
           await new Promise(r => setTimeout(r, 3000));
@@ -608,6 +663,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
       if (error) {
         console.log(`[AI] ${model} provider error: ${error}`);
         note(`${label}: ${shortErr(error)}`);
+        finishAICall(call, 'error', shortErr(error), [shortErr(error)]);
         continue;
       }
 
@@ -620,7 +676,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
           const done = await finishDraft(label, text, validateDraft, async () => {
             const remain = deadline - Date.now();
             if (remain < 3000) return null;
-            const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources, undefined, signal);
+            const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources, undefined, signal, [], 0, 'completion');
             return r?.text || null;
           }, getShortModelName(model), note);
           if (done) {
@@ -628,23 +684,29 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
             await setConfig(env, 'last_ai_provider', getShortModelName(model));
             await setConfig(env, 'last_ai_time', fmt.time());
             console.log(`[AI] ✅ ${getShortModelName(model)} SUCCESS (validated)`);
-            return completed;
+            finishAICall(call, 'success', `${done.length} chars`);
+            return withAICalls(completed);
           }
+          finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []);
           continue;
         }
+        if (!checkDraft(text, validateDraft, label, getShortModelName(model), note)) { finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []); continue; }
         const result = { text: raw ? text.trim() : cleanMarkdown(text.trim()), source: getShortModelName(model) };
         if (!raw) await setAICache(env, promptHash, result);
         await setConfig(env, 'last_ai_provider', getShortModelName(model));
         await setConfig(env, 'last_ai_time', fmt.time());
         console.log(`[AI] ✅ ${getShortModelName(model)} SUCCESS`);
-        return result;
+        finishAICall(call, 'success', `${result.text.length} chars`);
+        return withAICalls(result);
       }
       console.log(`[AI] ${model} returned invalid content`);
       lastAIValidation = { errors: [finish === 'length' ? 'truncated' : aiValidationReason(text)], draft: text || null, truncated: finish === 'length', source: getShortModelName(model) };
       note(`${label}: invalid response (${finish === 'length' ? 'truncated' : aiValidationReason(text)})`);
+      finishAICall(call, 'invalid', lastAIValidation.errors[0], lastAIValidation.errors);
     } catch (e) {
       console.error(`[AI] ${model} fail:`, e.message);
       note(`${label}: ${shortErr(e.message)}`);
+      finishAICall(call, 'error', shortErr(e.message), [shortErr(e.message)]);
     }
   }
   return null;
@@ -689,9 +751,9 @@ function buildAIPrompt(today, yesterday, mode, scenario, emotion, lang = 'en') {
   const otherCoins = t.coins.filter(c => !['bitcoin', 'ethereum', 'solana'].includes(c.id));
 
   for (const c of mainCoins) {
-    const ch24 = c.price_change_percentage_24h || 0;
-    const ch7d = c.price_change_percentage_7d_in_currency || t.changes7d?.[c.id] || 0;
-    const ch30d = c.price_change_percentage_30d_in_currency || t.changes30d?.[c.id] || 0;
+    const ch24 = c.price_change_percentage_24h ?? null;
+    const ch7d = c.price_change_percentage_7d_in_currency ?? t.changes7d?.[c.id] ?? null;
+    const ch30d = c.price_change_percentage_30d_in_currency ?? t.changes30d?.[c.id] ?? null;
     const info = COINS[c.id];
     coinChanges.push(`${info.symbol}: $${fmt.price(c.current_price)} | 24h: ${fmt.pct(ch24)} | 7d: ${fmt.pct(ch7d)} | 30d: ${fmt.pct(ch30d)} | Vol: ${fmt.vol(c.total_volume)}`);
   }
@@ -706,7 +768,7 @@ function buildAIPrompt(today, yesterday, mode, scenario, emotion, lang = 'en') {
   let futuresText = '';
   if (t.futures?.BTCUSDT) {
     const f = t.futures.BTCUSDT;
-    futuresText = `\nBTC Futures: Funding: ${f.fundingRate !== null ? f.fundingRate.toFixed(4) + '%' : 'N/A'} | OI: ${f.openInterest !== null ? fmt.vol(f.openInterest) : 'N/A'} | L/S: ${f.longShortRatio !== null ? f.longShortRatio.toFixed(2) : 'N/A'}`;
+    futuresText = `\nBTC Futures: Funding: ${f.fundingRate != null ? `${f.fundingRate >= 0 ? '+' : ''}${f.fundingRate.toFixed(3)}%` : '—'} | OI: ${f.openInterest != null ? fmt.vol(f.openInterest) : '—'}`;
   }
 
   let gainersText = '';
@@ -718,8 +780,8 @@ function buildAIPrompt(today, yesterday, mode, scenario, emotion, lang = 'en') {
     losersText = '\nTop Losers: ' + t.gainersLosers.losers.slice(0, 3).map(g => `${g.symbol} ${fmt.pct(g.price_change_percentage_24h)}`).join(', ');
   }
 
-  const btcDomChange = y.btcDominance != null ? (t.btcDominance - y.btcDominance).toFixed(1) : '0';
-  const fngChange = y.fearGreed != null ? (t.fearGreed - y.fearGreed) : 0;
+  const btcDomChange = y.btcDominance != null && t.btcDominance != null ? (t.btcDominance - y.btcDominance).toFixed(1) : null;
+  const fngChange = y.fearGreed != null && t.fearGreed != null ? (t.fearGreed - y.fearGreed) : null;
 
   const modeDesc = {
     normal: 'Standard professional analysis',
@@ -779,8 +841,8 @@ Example of the expected voice (Market Overview only):
 TODAY'S DATA:
 Date: ${t.date}
 Market Cap: ${fmt.cap(t.totalMarketCap)} | Volume 24H: ${fmt.vol(t.totalVolume)}
-BTC Dominance: ${Number(t.btcDominance || 0).toFixed(1)}% ${y.btcDominance != null ? `(change: ${btcDomChange >= 0 ? '+' : ''}${btcDomChange}%)` : ''}
-Fear & Greed: ${t.fearGreed}/100 (${t.fearClassification}) ${y.fearGreed != null ? `(change: ${fngChange >= 0 ? '+' : ''}${fngChange})` : ''}
+BTC Dominance: ${t.btcDominance != null ? `${Number(t.btcDominance).toFixed(1)}%` : '—'} ${btcDomChange != null ? `(change: ${btcDomChange >= 0 ? '+' : ''}${btcDomChange}%)` : ''}
+Fear & Greed: ${t.fearGreed != null ? `${t.fearGreed}/100 (${t.fearClassification})` : '—'} ${fngChange != null ? `(change: ${fngChange >= 0 ? '+' : ''}${fngChange})` : ''}
 
 Coins:
 ${coinChanges.join('\n')}
@@ -794,7 +856,7 @@ Trending: ${t.trending.map(x => x.item.symbol).join(', ')}
 
 YESTERDAY'S DATA:
 ${y.date ? `Date: ${y.date}` : 'No historical data'}
-${y.btcDominance != null ? `BTC Dominance: ${y.btcDominance}%` : ''}
+${y.btcDominance != null ? `BTC Dominance: ${Number(y.btcDominance).toFixed(1)}%` : ''}
 ${y.fearGreed != null ? `Fear & Greed: ${y.fearGreed}/100` : ''}
 
 Write the analysis now.`;
@@ -829,7 +891,8 @@ function stateDigest(s) {
   // so the model faithfully copied 27.15% / 12.11% into the prose while the
   // table printed -27.1% / -12.1% (Dec 5 21:00). The DATA's own precision
   // is what the model cites, so the DATA must print the table's precision.
-  const p1 = (v) => `${(v || 0) >= 0 ? '+' : ''}${(v || 0).toFixed(1)}%`;
+  const p1 = (v) => v == null ? '—' : `${v >= 0 ? '+' : ''}${Number(v).toFixed(1)}%`;
+  const pN = (v, n) => v == null ? '—' : `${v >= 0 ? '+' : ''}${Number(v).toFixed(n)}%`;
   const lines = [];
   lines.push(`REGIME: ${s.regime.label} (score ${s.regime.score}/100) — drivers: ${s.regime.reasons.join('; ')}`);
   lines.push(`BTC $${fmt.price(btc.current_price)} (24h ${p1(btc.price_change_percentage_24h)}, 7d ${p1(btc.price_change_percentage_7d_in_currency)}) · ETH $${fmt.price(eth.current_price)} (24h ${p1(eth.price_change_percentage_24h)})`);
@@ -840,17 +903,18 @@ function stateDigest(s) {
   if (lv) lines.push(`Range 24h: $${fmt.price(lv.l24)} – $${fmt.price(lv.h24)} · Range 7d: $${fmt.price(lv.l7)} – $${fmt.price(lv.h7)}`);
   const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
   lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green · Best ${sorted[0]?.id} ${p1(sorted[0]?.price_change_percentage_24h)} · Weakest ${sorted[sorted.length - 1]?.id} ${p1(sorted[sorted.length - 1]?.price_change_percentage_24h)}`);
-  lines.push(`Dominance ${Number(s.global.btcDominance || 0).toFixed(1)}% · Market cap ${fmt.cap(s.global.marketCap)} · Volume 24h ${fmt.vol(s.global.volume24h)}`);
-  lines.push(`Fear & Greed ${s.fearGreed.now} (yesterday ${s.fearGreed.yday})`);
+  const globalBits = [s.global.btcDominance != null && `Dominance ${Number(s.global.btcDominance).toFixed(1)}%`, s.global.marketCap != null && `Market cap ${fmt.cap(s.global.marketCap)}`, s.global.volume24h != null && `Volume 24h ${fmt.vol(s.global.volume24h)}`].filter(Boolean);
+  if (globalBits.length) lines.push(globalBits.join(' · '));
+  lines.push(`Fear & Greed ${s.fearGreed.now ?? '—'}${s.fearGreed.yday != null ? ` (yesterday ${s.fearGreed.yday})` : ''}`);
   const d = s.derivatives || {};
-  const f = (v) => (v != null ? p1(v) : '—');
+  const f = (v) => pN(v, 3);
   lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Open Interest ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${p1(d.oiDeltaPct)})` : ''} · ${d.dvolKind === 'RV7d' ? 'Realized vol 7d' : 'DVOL'} ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
   if (s.onchain) lines.push(`On-chain: fast fee ${s.onchain.feeFast ?? '—'} sat/vB · hashrate ${s.onchain.hashrateEHs != null ? Number(s.onchain.hashrateEHs).toFixed(1) : '—'} EH/s`);
-  if (s.defi) lines.push(`Liquidity: DeFi TVL ${fmt.cap(s.defi.tvl)}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${p1(s.defi.stableDelta7dPct)})` : ''));
+  if (s.defi && (s.defi.tvl != null || s.defi.stableSupply != null)) lines.push(`Liquidity:${s.defi.tvl != null ? ` DeFi TVL ${fmt.cap(s.defi.tvl)}` : ''}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${pN(s.defi.stableDelta7dPct, 2)})` : ''));
   const macroToday = (s.macro?.today || []).filter((e) => /high/i.test(e.impact || '')).slice(0, 3);
   if (macroToday.length) lines.push('Macro today (high impact): ' + macroToday.map((e) => `${e.title} (${e.country}) forecast ${e.forecast || '—'} previous ${e.previous || '—'}${e.actual ? ` actual ${e.actual}` : ''}`).join(' | '));
   if (s.macro?.nextHighImpact) { const e = s.macro.nextHighImpact; lines.push(`Next high-impact macro: ${e.title} (${e.country}) at ${new Date(e.ts).toISOString()} · forecast ${e.forecast || '—'} · previous ${e.previous || '—'}`); }
-  if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, SHOWN_HEADLINES).map((n) => `[${n.src}] ${n.title}`).join(' | '));
+  if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, SHOWN_HEADLINES).map((n) => `[${n.src}${n.ts ? `, ${Math.max(0, ((s.ts || Date.now()) - n.ts) / 3600000).toFixed(1)}h ago` : ''}] ${n.title}`).join(' | '));
   return lines.join('\n');
 }
 
@@ -858,12 +922,21 @@ const GROUND_RULES = `HARD RULES:
 - Use ONLY numbers that appear in the DATA block. Never invent a price, level, percentage or figure. If a number is not in the DATA, do not write it.
 - Cite every number EXACTLY as printed in the DATA (same value, same rounding — never add decimal places or precision the DATA does not show).
 - The DATA lists no per-coin market cap or 24h volume — never cite one. Cite only the figures shown (prices, changes, global cap/volume, funding, OI, TVL, F&G).
+- A price in a headline was true only as of that headline's publication time, not now; never present it as the current BTC price. The BTC line is the current price.
 - No price predictions. Ever. Speak in scenarios with triggers taken from the DATA.
 - Scenario Levels are range bounds from the DATA (a 24h or 7d high/low) — never the current price. A level equal to the current price is not a trigger.
 - Your read must agree with the REGIME line; if you argue against it, say so explicitly and why.
 - Plain, literate, professional English. No hype, no emojis inside the analysis text.`;
 
 function buildFlagshipPrompt(s, lang = 'en') {
+  // No sparkline = no range bounds in the DATA. Say so deterministically
+  // instead of asking for ABOVE/BELOW triggers the validator must reject.
+  const lv = s._levels;
+  const levelRule = lv ? '' : '\n- Range levels are UNAVAILABLE: every scenario is exactly Level: NONE and Side: NONE. Never substitute the current price and never cite a support, resistance or range figure anywhere.';
+  const baseLevel = lv ? 'a BTC price level from the DATA — one of the 24h/7d range bounds, never the current price — or NONE' : 'NONE';
+  const baseSide = lv ? 'ABOVE, BELOW or NONE' : 'NONE';
+  const bullLevel = lv ? '...' : 'NONE', bearLevel = bullLevel;
+  const bullSide = lv ? 'ABOVE' : 'NONE', bearSide = lv ? 'BELOW' : 'NONE';
   if (lang === 'fa') {
     return `You are TradeAgent IV, a senior crypto market analyst writing the flagship analysis for a Persian-language Telegram channel. This is the channel's ONLY analysis post — everything else is data. Make it count: sharp, clear, and honest.
 
@@ -872,7 +945,7 @@ LANGUAGE: Write EVERYTHING in Persian — native, professional, journalistic fin
 DATA (Market State, the only source you may cite):
 ${stateDigest(s)}
 
-${GROUND_RULES}
+${GROUND_RULES}${levelRule}
 
 Write the analysis in EXACTLY this format (keep the === markers, nothing before or after):
 ===VERDICT===
@@ -888,30 +961,28 @@ At least TWO of the three drivers MUST be distinct news events from the Headline
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
-Level: a BTC price level from the DATA — one of the 24h/7d range bounds, never the current price — or NONE
-Side: ABOVE, BELOW or NONE
+Level: ${baseLevel}
+Side: ${baseSide}
 Text: (in Persian) the trigger (a level or scheduled event from the DATA) → the likely path if it fires.
 ===SCENARIO:BULL===
 Lean: UP
-Level: ...
-Side: ABOVE
+Level: ${bullLevel}
+Side: ${bullSide}
 Text: (in Persian) ...
 ===SCENARIO:BEAR===
 Lean: DOWN
-Level: ...
-Side: BELOW
+Level: ${bearLevel}
+Side: ${bearSide}
 Text: (in Persian) ...
 ===WATCH===
-One Persian line: the next event or level that matters, with its time if it is in the DATA.
-===INVALIDATION===
-One Persian line: the single fact that would invalidate this read — phrase it with a number or level FROM THE DATA BLOCK ABOVE (a price, a F&G value, a funding/OI figure, a 24h/7d level). Never invent a threshold: e.g. DO NOT write "Fear & Greed above 50" — 50 is not in the DATA block.`;
+One Persian line: the next event or level that matters, with its time if it is in the DATA.`;
   }
   return `You are TradeAgent IV, a senior crypto market analyst writing the flagship analysis for a Telegram channel. This is the channel's ONLY analysis post — everything else is data. Make it count: sharp, clear, and honest.
 
 DATA (Market State, the only source you may cite):
 ${stateDigest(s)}
 
-${GROUND_RULES}
+${GROUND_RULES}${levelRule}
 
 Write the analysis in EXACTLY this format (keep the === markers, nothing before or after):
 ===VERDICT===
@@ -927,27 +998,25 @@ At least TWO of the three drivers MUST be distinct news events from the Headline
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: UP, DOWN or FLAT
-Level: a BTC price level from the DATA — one of the 24h/7d range bounds, never the current price — or NONE
-Side: ABOVE, BELOW or NONE
+Level: ${baseLevel}
+Side: ${baseSide}
 Text: the trigger (a level or scheduled event from the DATA) → the likely path if it fires.
 ===SCENARIO:BULL===
 Lean: UP
-Level: ...
-Side: ABOVE
+Level: ${bullLevel}
+Side: ${bullSide}
 Text: ...
 ===SCENARIO:BEAR===
 Lean: DOWN
-Level: ...
-Side: BELOW
+Level: ${bearLevel}
+Side: ${bearSide}
 Text: ...
 ===WATCH===
 One line: the next event or level that matters, with its time if it is in the DATA.
-===INVALIDATION===
-One line: the single fact that would invalidate this read — phrase it with a number or level FROM THE DATA BLOCK ABOVE (a price, a F&G value, a funding/OI figure, a 24h/7d level). Never invent a threshold: e.g. DO NOT write "Fear & Greed above 50" — 50 is not in the DATA block, and a bare number with no anchor is wrong.
 ===PERSIAN===
 A summary written NATIVELY in Persian for Persian readers (never a word-by-word translation), with exactly these 4 labeled lines — ALL FOUR ARE MANDATORY, the draft is REJECTED if any line is missing, so write all four every time:
 حکم: <one sentence — the market verdict>
-سطوح: <key support/resistance levels from the DATA, $ figures in Latin digits>
+سطوح: ${lv ? '<key support/resistance levels from the DATA, $ figures in Latin digits>' : '<say in Persian that range levels are unavailable; invent no level>'}
 سناریو: <the base case, and what activates the bull and bear cases>
 مراقبت: <the next thing to watch, with its time if it is in the DATA>
 Copy the four labels exactly as written (حکم: سطوح: سناریو: مراقبت:), each on its own line, in this order, with nothing before the first label and nothing after the last line.
@@ -995,6 +1064,7 @@ function numericCorpus(s, extra = []) {
   push(s.onchain?.feeFast); push(s.onchain?.feeHalfHour); push(s.onchain?.hashrateEHs);
   push(s.defi?.tvl); push(s.defi?.stableSupply); push(s.defi?.stableDelta7dPct);
   push(s.regime?.score);
+  for (const v of s._extraNumbers || []) push(v);
   for (const e of [...(s.macro?.today || []), s.macro?.nextHighImpact, ...(extra || [])]) {
     if (!e) continue;
     for (const k of ['forecast', 'previous', 'actual']) { const n = parseFloat(String(e[k] ?? '').replace(/[^0-9.\-]/g, '')); if (Number.isFinite(n)) vals.push(n); }
@@ -1005,9 +1075,10 @@ function numericCorpus(s, extra = []) {
   return vals.filter((v) => v !== 0);
 }
 
+const normDigits = (t) => String(t ?? '').replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/٬/g, ',').replace(/٫/g, '.');
 function extractNumbers(text) {
-  const cleaned = String(text).replace(/\d{1,2}:\d{2}/g, ' ').replace(/===?[A-Z:]+===/g, ' ')
-    .replace(/\b\d+\s?(?:h|hr|hrs|hours?|d|days?|w|weeks?|mins?|minutes?)\b/gi, ' ');
+  const cleaned = normDigits(text).replace(/\d{1,2}:\d{2}/g, ' ').replace(/===?[A-Z:]+===/g, ' ')
+    .replace(/\b\d+(?:\s+|-)?(?:h|hr|hrs|hours?|d|days?|w|weeks?|mins?|minutes?)\b/gi, ' ').replace(/\d+\s*(?:ساعته|ساعت|روزه|روز|هفته|دقیقه|س(?=[\s/،).])|ر(?=[\s/،).]))/g, ' ');
   const out = [];
   for (const m of cleaned.matchAll(/\$?\s?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?([kKmMbB](?![A-Za-z]))?/g)) {
     let n = parseFloat(m[1].replace(/,/g, ''));
@@ -1056,7 +1127,7 @@ function validateGrounded(text, s, extra = []) {
 }
 
 // ── Flagship structure ──────────────────────────────────────────────
-const FLAGSHIP_SECTIONS = ['VERDICT', 'OVERVIEW', 'DRIVERS', 'SCENARIOS', 'WATCH', 'INVALIDATION', 'PERSIAN'];
+const FLAGSHIP_SECTIONS = ['VERDICT', 'OVERVIEW', 'DRIVERS', 'SCENARIOS', 'WATCH', 'PERSIAN'];
 
 function parseFlagship(text) {
   const parts = {};
@@ -1072,7 +1143,7 @@ function parseFlagship(text) {
   for (const kind of ['BASE', 'BULL', 'BEAR']) {
     const raw = parts[`SCENARIO:${kind}`] || '';
     const field = (name) => (raw.match(new RegExp(`${name}:\\s*(.+)`)) || [])[1]?.trim() || '';
-    const lvl = parseFloat(field('Level').replace(/[^0-9.]/g, ''));
+    const lvl = parseFloat(normDigits(field('Level')).replace(/[^0-9.]/g, ''));
     scenarios.push({
       kind, lean: field('Lean').toUpperCase(), level: Number.isFinite(lvl) ? lvl : null,
       side: field('Side').toUpperCase(),
@@ -1083,7 +1154,7 @@ function parseFlagship(text) {
     verdict: parts.VERDICT || '', overview: parts.OVERVIEW || '',
     drivers: (parts.DRIVERS || '').split(/\n+/).map((l) => l.replace(/^\d+\.\s*/, '').trim()).filter(Boolean),
     watch: parts.WATCH || '',
-    invalidation: parts.INVALIDATION || '', persian: parts.PERSIAN || '', scenarios,
+    invalidation: parts.INVALIDATION || '', persian: normalizePersianLabels(parts.PERSIAN || ''), scenarios,
     _sections: Object.keys(parts),
   };
 }
@@ -1094,29 +1165,108 @@ function parseFlagship(text) {
 // field check the reader would pass. Dec 6 13:00 Gemini failed on a
 // missing سناریو; the label may have been there in an Arabic spelling.
 const normFa = (t) => String(t || '').replace(/[يى]/g, 'ی').replace(/ك/g, 'ک');
+// Tolerate the wrappers models actually emit (• **حکم:**, - <b>سطوح:</b>,
+// a label alone with its content wrapped to the next line) by normalizing
+// to the bare label once, so validator and both renderers see one shape.
+function normalizePersianLabels(text) {
+  const labels = 'حکم|سطوح|سناریو|مراقبت';
+  return normFa(text)
+    .replace(new RegExp(`^[\\s\\u200e\\u200f]*(?:[•▸\\-–]\\s*|\\*\\s+|\\d+[.)]\\s*)?(?:\\*\\*|<b>)?\\s*(${labels})\\s*(?:\\*\\*|</b>)?\\s*[:：]\\s*(?:\\*\\*|</b>)?\\s*`, 'gm'), '$1: ')
+    .replace(new RegExp(`^(${labels}): \\n\\s*(?!(?:${labels}):)`, 'gm'), '$1: ')
+    .trim();
+}
+
+function deterministicInvalidation(p, s, lang) {
+  const base = p.scenarios.find((x) => x.kind === 'BASE') || {};
+  const bull = p.scenarios.find((x) => x.kind === 'BULL');
+  const bear = p.scenarios.find((x) => x.kind === 'BEAR');
+  const lv = s._levels || {};
+  const money = (v) => `$${fmt.price(v)}`;
+  if (base.lean === 'UP') {
+    const v = bear?.level ?? lv.l24 ?? lv.l7;
+    if (v != null) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین زیر ${money(v)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close below ${money(v)} invalidates the base case.`;
+  } else if (base.lean === 'DOWN') {
+    const v = bull?.level ?? lv.h24 ?? lv.h7;
+    if (v != null) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین بالای ${money(v)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close above ${money(v)} invalidates the base case.`;
+  } else {
+    const lo = lv.l24 ?? bear?.level, hi = lv.h24 ?? bull?.level;
+    if (lo != null && hi != null && lo !== hi) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین بیرون از محدوده ${money(lo)} تا ${money(hi)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close outside ${money(lo)}–${money(hi)} invalidates the base case.`;
+  }
+  return lang === 'fa' ? 'یک حرکت قاطع خلاف سناریوی پایه، این خوانش را باطل می‌کند.' : 'A decisive move against the base case invalidates this read.';
+}
+
+// Bounded present-claim guard: only VERDICT/OVERVIEW/DRIVERS, only a direct
+// BTC/Bitcoin dollar claim in the same sentence, scenarios exempt. A stale
+// headline price is in the grounding corpus, so grounding alone let
+// "sub-$46K" pass while BTC traded at $47,610. Direct price predicates
+// only: a bare "at" counts solely right after BTC/Bitcoin (plus is/now/
+// range-bound…), non-price nouns in the clause (OI, volume, supply, ETF
+// flows, cap…) are not a price, and neither is an M/B/T amount — the first
+// cut rejected "BTC open interest at $5.27B" as a $5.27 price.
+function presentPriceErrors(p, cur) {
+  if (!cur) return [];
+  const errors = [];
+  const past = /\b(earlier|yesterday|previously|was|were|had|then|at publication|when published|as of|last night|overnight)\b/i;
+  const claimRe = /\b(sub|below|under|above|over|trades?|trading|rebounds?|rebounding|priced|at)\b\s*(?:at\s+|to\s+)?[-–]?\s*\$([\d,]+(?:\.\d+)?)\s*([kKmMbBtT](?![A-Za-z])|million|billion|trillion)?/gi;
+  const nonPrice = /\b(open interest|oi|volume|supply|flows?|inflows?|outflows?|cap(?:italization)?|tvl|liquidations?|holdings?|reserves?|support|resistance)\b/i;
+  const directAt = /^(?:BTC|Bitcoin)(?:'s|\/USD)?(?:\s+(?:price|is|remains?|stands?|sits?|holds?|now|currently|still|range-bound|flat|steady|calm))*$/i;
+  for (const field of [p.verdict, p.overview, ...(p.drivers || [])]) {
+    for (const sentence of normDigits(field).split(/(?<=[.!?])\s+|\n+/)) {
+      if (past.test(sentence)) continue;
+      for (const m of sentence.matchAll(claimRe)) {
+        if (m[3] && !/^k$/i.test(m[3])) continue; // $500M / $5.27B / $0.9T is never the BTC price
+        const before = sentence.slice(0, m.index);
+        const subjectAt = Math.max(before.toLowerCase().lastIndexOf('btc'), before.toLowerCase().lastIndexOf('bitcoin'));
+        if (subjectAt < 0 && !(m[1].toLowerCase() === 'sub' && /\b(BTC|Bitcoin)\b/i.test(sentence))) continue;
+        if (subjectAt >= 0 && m.index - subjectAt > 110) continue;
+        const between = subjectAt >= 0 ? sentence.slice(subjectAt, m.index) : '';
+        // Judge the clause holding the claim, so "BTC open interest rose
+        // while price trades at …" counts and "BTC open interest above …" does not.
+        if (nonPrice.test(between.split(/[,;]|\b(?:and|but|while)\b/i).pop())) continue;
+        if (m[1].toLowerCase() === 'at' && !directAt.test(between.replace(/,/g, '').trim())) continue;
+        let x = parseFloat(m[2].replace(/,/g, ''));
+        if (m[3]) x *= 1e3;
+        const word = m[1].toLowerCase();
+        const ok = ['sub', 'below', 'under'].includes(word) ? cur < x
+          : ['above', 'over'].includes(word) ? cur > x
+          : Math.abs(cur - x) / cur <= 0.005;
+        if (!ok) errors.push(`present BTC price claim "${m[0].trim()}" contradicts current BTC $${fmt.price(cur)}`);
+      }
+    }
+  }
+  return [...new Set(errors)];
+}
 
 function validateFlagship(text, s, lang = 'en') {
   const errors = [];
   // Dec 2 21:00: the Persian summary printed «اتریش» (Austria) — a typo
   // no reader can parse as a market term. Reject the draft, don't ship it.
-  if (normFa(text).includes('اتریش')) errors.push("persian typo: 'اتریش' must never appear");
+  let judged = String(text).replace(/===INVALIDATION===[\s\S]*?(?====[A-Z:]+===|$)/, ''); // legacy model invalidation is replaced, never judged
+  // No range bounds: scenario levels are deterministically NONE (below), so
+  // a disobedient Level: field is replaced, never judged or shipped. An
+  // invented figure in the scenario TEXT still fails grounding.
+  if (!s._levels) judged = judged.replace(/^Level:.*$/gm, 'Level: NONE');
+  if (normFa(judged).includes('اتریش')) errors.push("persian typo: 'اتریش' must never appear");
   const p = parseFlagship(text);
+  if (!s._levels) for (const sc of p.scenarios) { sc.level = null; sc.side = 'NONE'; }
   const required = lang === 'fa' ? FLAGSHIP_SECTIONS.filter((x) => x !== 'PERSIAN') : FLAGSHIP_SECTIONS;
   for (const sec of required) if (!p._sections.includes(sec) && sec !== 'SCENARIOS') errors.push(`missing section ${sec}`);
   if (!p._sections.some((k) => k.startsWith('SCENARIO:'))) errors.push('missing scenarios');
   if (p.verdict.length < 10) errors.push('verdict too short');
-  if (p.drivers.length < 3) errors.push('needs exactly 3 ranked drivers');
+  if (p.drivers.length !== 3) errors.push('needs exactly 3 ranked drivers');
   for (const sc of p.scenarios) {
     if (!['UP', 'DOWN', 'FLAT'].includes(sc.lean)) errors.push(`${sc.kind}: bad lean`);
     if (!sc.text || sc.text.length < 20) errors.push(`${sc.kind}: text too short`);
     if (sc.level != null && !['ABOVE', 'BELOW'].includes(sc.side) && sc.lean !== 'FLAT') errors.push(`${sc.kind}: level without side`);
   }
-  if (!p.invalidation) errors.push('missing invalidation line');
+  p.invalidation = deterministicInvalidation(p, s, lang);
   // Dec 3 + Dec 4 drafts set BULL and BEAR to the SAME level (the current
   // price), so both scenarios "trigger" at once and neither means anything.
   const bull = p.scenarios.find((sc) => sc.kind === 'BULL');
   const bear = p.scenarios.find((sc) => sc.kind === 'BEAR');
   if (bull?.level != null && bear?.level != null && bull.level === bear.level) errors.push('bull and bear levels must differ');
+  if (bull?.level != null && bull.side !== 'ABOVE') errors.push('BULL: side must be ABOVE');
+  if (bear?.level != null && bear.side !== 'BELOW') errors.push('BEAR: side must be BELOW');
   // v6.1.28 (Dec 5 21:00): the flagship covered 0 of 4 shown headlines —
   // drivers were all price-derived because nothing required news. When the
   // DATA showed topic headlines, at least one ranked driver must name one.
@@ -1133,9 +1283,17 @@ function validateFlagship(text, s, lang = 'en') {
       // (Dec 7 covered 3 stories, missed FOMC/CPI/ETF-week/weekend-low).
       // When the shown headlines carry >=4 topic words, TWO distinct
       // drivers must name headline events. Stricter, never looser.
-      const required = topics.length >= 4 ? 2 : 1;
-      const newsDrivers = p.drivers.filter((d) => topics.some((t) => stemRe(t).test(d.toLowerCase()))).length;
-      if (newsDrivers < required) errors.push(`at least ${required === 2 ? 'two drivers' : 'one driver'} must name ${required === 2 ? 'headline events' : 'a headline event'} from the DATA (headlines: ${topics.join(', ')})`);
+      const headlines = [];
+      for (const n of (s.news || []).slice(0, SHOWN_HEADLINES)) {
+        const set = newsTopics(n.title || '');
+        if (set.length && !headlines.some((h) => h.join(',') === set.join(','))) headlines.push(set);
+      }
+      const required = Math.min(headlines.length, topics.length >= 4 ? 2 : 1);
+      const driverSets = p.drivers.map((d) => topics.filter((t) => stemRe(t).test(d.toLowerCase())));
+      const edges = driverSets.map((set) => headlines.map((h, i) => set.some((t) => h.includes(t)) ? i : -1).filter((i) => i >= 0));
+      const match = (di, used) => di >= edges.length ? 0 : Math.max(match(di + 1, used), ...edges[di].filter((i) => !used.has(i)).map((i) => 1 + match(di + 1, new Set([...used, i]))));
+      const distinctSets = new Set(driverSets.filter((x) => x.length).map((x) => x.join(','))).size;
+      if (match(0, new Set()) < required || distinctSets < required) errors.push(`at least ${required === 2 ? 'two drivers' : 'one driver'} must name ${required === 2 ? 'headline events' : 'a headline event'} from the DATA (distinct headline topic sets; headlines: ${topics.join(', ')})`);
     }
   }
   // v6.1.28 (Dec 5 21:00): BASE level was the current price ($44,328), so
@@ -1146,14 +1304,18 @@ function validateFlagship(text, s, lang = 'en') {
   const lv = s._levels;
   const isBound = (l) => lv && [lv.h24, lv.l24, lv.h7, lv.l7].some((b) => b != null && Math.abs(l - b) / b <= 0.005);
   for (const sc of p.scenarios) {
-    if (sc.level != null && cur && Math.abs(sc.level - cur) / cur <= 0.005 && !isBound(sc.level)) errors.push(`${sc.kind}: level must be a range bound, not the current price`);
+    if (sc.level != null && !isBound(sc.level)) errors.push(`${sc.kind}: level must be a range bound, not the current price`);
   }
+  errors.push(...presentPriceErrors(p, cur));
   if (lang !== 'fa') {
     if (!/[؀-ۿ]/.test(p.persian)) errors.push('persian summary missing');
-    for (const f of ['حکم', 'سطوح', 'سناریو', 'مراقبت']) if (!normFa(p.persian).includes(f)) errors.push(`persian summary missing field ${f}`);
+    const faLines = normFa(p.persian).split('\n');
+    const labelAt = ['حکم', 'سطوح', 'سناریو', 'مراقبت'].map((f) => faLines.findIndex((l) => new RegExp(`^\\s*${f}\\s*[:：]\\s*\\S`).test(l)));
+    labelAt.forEach((at, i) => { if (at < 0) errors.push(`persian summary missing field ${['حکم', 'سطوح', 'سناریو', 'مراقبت'][i]}`); });
+    if (labelAt.every((x) => x >= 0) && labelAt.some((x, i) => i && x <= labelAt[i - 1])) errors.push('persian summary fields out of order');
     if (p.persian.length > text.length * 0.4) errors.push('persian summary over 40%');
   }
-  const g = validateGrounded(text, s);
+  const g = validateGrounded(judged, s);
   // v6.1.29: bracket the values — Dec 6 13:00 the notice read
   // "ungrounded numbers: 50" and 50 looked like a COUNT of bad numbers,
   // when it was the ONE bad VALUE (the F&G threshold 50). Brackets keep a

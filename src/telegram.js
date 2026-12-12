@@ -7,8 +7,10 @@ import { getConfig } from './store.js';
 // 15. TELEGRAM API
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+const NON_IDEMPOTENT = new Set(['sendMessage', 'sendRichMessage', 'sendSticker', 'sendPoll', 'copyMessage']);
 async function tgMethod(token, method, body) {
   const url = `https://api.telegram.org/bot${token}/${method}`;
+  let retried429 = false;
   for (let i = 0; i < 3; i++) {
     try {
       const r = await fetchWithTimeout(url, {
@@ -19,12 +21,27 @@ async function tgMethod(token, method, body) {
       const d = await r.json();
       if (!d.ok) {
         const err = new Error(d.description || `TG ${method} error`);
-        err.code = d.error_code; throw err;
+        err.code = d.error_code || r.status; err.retryAfter = d.parameters?.retry_after; throw err;
       }
       return d;
     } catch (e) {
       const msg = (e.message || '').toLowerCase();
       if (msg.includes('not modified')) throw e;
+      if (e.code === 429 && !retried429 && i < 2) {
+        const raw = Number(e.retryAfter);
+        const wait = Number.isFinite(raw) && raw >= 0 ? raw : 1;
+        // Cap the sleep truthfully: a retry_after past 10s is surfaced,
+        // never slept through unbounded and never retried early.
+        if (wait > 10) throw e;
+        retried429 = true;
+        await new Promise((r) => setTimeout(r, wait * 1000));
+        continue;
+      }
+      // Deterministic client errors will fail identically. A timeout/5xx
+      // on a send is ambiguous — Telegram may have posted it — so never
+      // risk a duplicate channel post by retrying it.
+      if ([400, 401, 403, 404, 429].includes(e.code)) throw e;
+      if (NON_IDEMPOTENT.has(method) && (e.code >= 500 || !e.code)) throw e;
       if (i === 2) throw e;
       await new Promise((r) => setTimeout(r, 1500 * (i + 1)));
     }
@@ -32,20 +49,27 @@ async function tgMethod(token, method, body) {
 }
 
 async function sendRich(env, chatId, richHtml, fallback, markup = null, lang = 'en') {
-  // v6.1.11 CPU diet: the classic fallback is LAZY — call sites pass a
-  // thunk (() => buildX(...)) and it is built only when rich is off or the
-  // rich send fails. Building it eagerly cost ~1.4ms on every price tick
-  // for a post that is almost never sent. A plain string still works.
   const resolveFallback = async () => (typeof fallback === 'function' ? await fallback() : fallback);
-  // Panel toggle (config rich_mode): off = classic format everywhere.
-  if ((await getConfig(env, 'rich_mode', 'on')) === 'off') return sendMessage(env, chatId, await resolveFallback(), markup);
+  if ((await getConfig(env, 'rich_mode', 'on')) === 'off') {
+    const sent = await sendMessage(env, chatId, await resolveFallback(), markup);
+    if (sent) sent._format = 'classic';
+    return sent;
+  }
   const body = { chat_id: chatId, rich_message: { html: richHtml } };
   if (markup) body.reply_markup = markup;
   try {
-    return await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendRichMessage', body);
+    const sent = await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendRichMessage', body);
+    if (sent) sent._format = 'rich';
+    return sent;
   } catch (e) {
-    console.error('[TG] sendRichMessage failed, falling back to HTML:', e.message);
-    return sendMessage(env, chatId, await resolveFallback(), markup);
+    // Classic on any definite 400 — Telegram posted nothing, whatever its
+    // wording (markup, too long, bad entity…). Timeout/5xx may mean the
+    // Rich post landed, and 401/403/404 are not fixed by classic.
+    if (e.code !== 400) throw e;
+    console.error('[TG] sendRichMessage rejected (400), falling back to HTML:', e.message);
+    const sent = await sendMessage(env, chatId, await resolveFallback(), markup);
+    if (sent) sent._format = 'classic';
+    return sent;
   }
 }
 
@@ -59,46 +83,74 @@ async function sendPoll(env, chatId, question, options) {
 // admin PV as an exact copy. The cron path NEVER calls this. Never throws:
 // a failed copy must not fail the send itself.
 async function copyToAdmin(env, res) {
-  if (!env.ADMIN_ID || !res) return;
-  const list = Array.isArray(res) ? res : [res];
-  for (const r of list) {
+  if (!env.ADMIN_ID || !res) return { copied: 0, failed: [] };
+  const flat = [];
+  for (const r of (Array.isArray(res) ? res : [res])) flat.push(...(r?._messages?.length ? r._messages : [r]));
+  let copied = 0; const failed = [];
+  for (const r of flat) {
     const mid = r?.result?.message_id;
     if (!mid) continue;
     try {
-      await tgMethod(env.TELEGRAM_BOT_TOKEN, 'copyMessage', {
-        chat_id: env.ADMIN_ID,
-        from_chat_id: env.TELEGRAM_CHANNEL_ID,
-        message_id: mid,
-      });
-    } catch (e) {
-      console.error('[PV-COPY] failed for msg', mid, e.message);
-    }
+      await tgMethod(env.TELEGRAM_BOT_TOKEN, 'copyMessage', { chat_id: env.ADMIN_ID, from_chat_id: env.TELEGRAM_CHANNEL_ID, message_id: mid });
+      copied++;
+    } catch (e) { console.error('[PV-COPY] failed for msg', mid, e.message); failed.push({ message_id: mid, error: e.message }); }
   }
+  if (failed.length) {
+    try { await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendMessage', { chat_id: env.ADMIN_ID, text: `PV copy partial: ${copied} copied, ${failed.length} failed (${failed.map((x) => x.message_id).join(', ')}). The channel post itself was sent.` }); } catch {}
+  }
+  return { copied, failed };
+}
+function splitTelegramHtml(text, limit = 4096) {
+  const src = String(text ?? '');
+  if (src.length <= limit) return [src];
+  const tags = ['blockquote', 'pre', 'code', 'b', 'i', 'u', 's'];
+  const chunks = []; let rest = src; let reopen = [];
+  while (rest) {
+    const prefix = reopen.map((t) => `<${t}>`).join('');
+    if (prefix.length + rest.length <= limit) { chunks.push(prefix + rest); break; }
+    let cut = rest.lastIndexOf('\n\n', limit - prefix.length - 80);
+    if (cut < limit / 3) cut = rest.lastIndexOf('\n', limit - prefix.length - 80);
+    if (cut < limit / 3) cut = rest.lastIndexOf(' ', limit - prefix.length - 80);
+    if (cut < 1) cut = limit - prefix.length - 80;
+    let chunk = rest.slice(0, cut).trimEnd(); rest = rest.slice(cut).trimStart();
+    const open = [...reopen];
+    for (const m of chunk.matchAll(/<(\/?)(blockquote|pre|code|b|i|u|s)(?:\s[^>]*)?>/g)) {
+      if (!m[1]) open.push(m[2]); else { const i = open.lastIndexOf(m[2]); if (i >= 0) open.splice(i, 1); }
+    }
+    chunks.push(prefix + chunk + [...open].reverse().map((t) => `</${t}>`).join(''));
+    reopen = open.filter((t) => tags.includes(t));
+  }
+  return chunks;
 }
 
 async function sendMessage(env, chatId, text, markup = null) {
-  const body = { chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true };
-  if (markup) body.reply_markup = markup;
-
-  try {
-    return await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendMessage', body);
-  } catch (e) {
-    // If HTML parsing fails, retry without parse_mode
-    const msg = (e.message || '').toLowerCase();
-    if (msg.indexOf("parse entities") !== -1 || msg.indexOf("bad request") !== -1 || msg.indexOf("html") !== -1) {
-      console.log('[TG] HTML parse failed, retrying without parse_mode');
-      const fallbackBody = { 
-        chat_id: chatId, 
-        text: text.replace(/<[^>]*>/g, ''), 
-        disable_web_page_preview: true 
-      };
-      if (markup) fallbackBody.reply_markup = markup;
-      return await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendMessage', fallbackBody);
+  const chunks = splitTelegramHtml(text);
+  const sent = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const body = { chat_id: chatId, text: chunks[i], parse_mode: 'HTML', disable_web_page_preview: true };
+    if (markup && i === chunks.length - 1) body.reply_markup = markup;
+    try {
+      try { sent.push(await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendMessage', body)); }
+      catch (e) {
+        if (!/can't parse entities|parse entities|unsupported start tag|unclosed|entity/i.test(e.message || '')) throw e;
+        const fallbackBody = { chat_id: chatId, text: chunks[i].replace(/<[^>]*>/g, ''), disable_web_page_preview: true };
+        if (body.reply_markup) fallbackBody.reply_markup = body.reply_markup;
+        sent.push(await tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendMessage', fallbackBody));
+      }
+    } catch (e) {
+      // Earlier chunks are live: name them on the error so callers record a
+      // partial post and dedup never invites a duplicate first chunk.
+      if (sent.length) {
+        e.partial = true; e._messages = [...sent];
+        e.message = `partial send: ${sent.length}/${chunks.length} chunks posted (message_id ${sent.map((m) => m?.result?.message_id ?? '?').join(', ')}); chunk ${i + 1} failed: ${e.message}`;
+      }
+      throw e;
     }
-    throw e;
   }
+  const last = sent[sent.length - 1];
+  if (last && sent.length > 1) last._messages = sent;
+  return last;
 }
-
 async function sendSticker(env, chatId, stickerFileId) {
   return tgMethod(env.TELEGRAM_BOT_TOKEN, 'sendSticker', { chat_id: chatId, sticker: stickerFileId });
 }
@@ -163,33 +215,31 @@ async function getStickerFileId(env) {
   } catch (e) {
     console.error(`[STICKER] getStickerSet FAILED: ${e.message} | Set: ${STICKER_SET_NAME}`);
     console.error(`[STICKER] HINT: Bot must be owner/admin of sticker set "${STICKER_SET_NAME}"`);
-    // v6.1.15: rethrow instead of returning null — the caller must know WHY
-    // there is no file_id (fetch failure vs empty set). /debug already
-    // try/catches this call; sendChannelSticker maps it to `error: …`.
-    throw e;
+    return FALLBACK_STICKER_FILE_ID; // thrown lookup self-heals like an empty set
   }
 }
 
-async function sendChannelSticker(env) {
-  if (!env.TELEGRAM_CHANNEL_ID) {
-    console.log('[STICKER] No TELEGRAM_CHANNEL_ID');
-    return 'skipped: no channel id';
-  }
+async function sendChannelStickerDetailed(env) {
+  if (!env.TELEGRAM_CHANNEL_ID) return { status: 'skipped: no channel id', message_id: null };
   try {
     const fileId = await getStickerFileId(env);
-    if (fileId) {
-      await sendSticker(env, env.TELEGRAM_CHANNEL_ID, fileId);
-      console.log('[STICKER] Sent sticker to channel');
-      return 'sent';
-    } else {
-      console.log('[STICKER] No file_id available, skipping');
-      return 'skipped: no file_id';
+    if (!fileId) return { status: 'skipped: no file_id', message_id: null };
+    try {
+      const sent = await sendSticker(env, env.TELEGRAM_CHANNEL_ID, fileId);
+      return { status: 'sent', message_id: sent?.result?.message_id ?? null };
+    } catch (e) {
+      if (fileId === FALLBACK_STICKER_FILE_ID || e.code !== 400) throw e; // only a definite bad-file rejection may self-heal
+      await env.ALERTS_KV?.delete('sticker:file_id').catch(() => {});
+      const sent = await sendSticker(env, env.TELEGRAM_CHANNEL_ID, FALLBACK_STICKER_FILE_ID);
+      return { status: 'sent', message_id: sent?.result?.message_id ?? null };
     }
   } catch (e) {
     console.error('[STICKER] Send error:', e.message);
-    return `error: ${e.message}`;
+    return { status: `error: ${e.message}`, message_id: null };
   }
 }
+
+async function sendChannelSticker(env) { return (await sendChannelStickerDetailed(env)).status; }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 16. KEYBOARDS
@@ -296,4 +346,4 @@ function alertsInline(states) {
   return { inline_keyboard: rows };
 }
 
-export { tgMethod, sendMessage, sendRich, sendPoll, sendSticker, answerCallback, editMessage, getStickerFileId, sendChannelSticker, copyToAdmin, mainKeyboard, getAdminInline, aiModeInline, scenarioInline, alertsInline };
+export { tgMethod, sendMessage, sendRich, sendPoll, sendSticker, answerCallback, editMessage, getStickerFileId, sendChannelSticker, sendChannelStickerDetailed, splitTelegramHtml, copyToAdmin, mainKeyboard, getAdminInline, aiModeInline, scenarioInline, alertsInline };

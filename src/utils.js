@@ -16,6 +16,11 @@ function esc(text) {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+// Model text is untrusted: keep only bare bold/italic, escape links/tags.
+function safeAIHtml(text) {
+  return esc(String(text ?? '')).replace(/&lt;(\/?)(b|i)&gt;/g, '<$1$2>');
+}
+
 function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
@@ -38,12 +43,20 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   // chain in res.json() with no timeout at all. It fires at most once
   // (once:true) and the controller is garbage-collected with the chain,
   // so leaving it attached is not a leak.
+  const timedOut = (e) => e?.name === 'AbortError'
+    ? new Error(ext?.aborted ? 'Aborted (chain deadline)' : `Timeout after ${timeoutMs}ms`) : e;
   return fetch(url, { ...options, signal: controller.signal })
-    .catch(e => {
-      if (e.name === 'AbortError') throw new Error(ext?.aborted ? 'Aborted (chain deadline)' : `Timeout after ${timeoutMs}ms`);
-      throw e;
+    .then((res) => {
+      // Headers are not completion: keep the same timer wired through the
+      // body read, and clear it only once a body method settles.
+      for (const name of ['json', 'text', 'arrayBuffer']) {
+        if (typeof res?.[name] !== 'function') continue;
+        const read = res[name].bind(res);
+        try { res[name] = async (...args) => { try { return await read(...args); } catch (e) { throw timedOut(e); } finally { clearTimeout(timeoutId); } }; } catch {}
+      }
+      return res;
     })
-    .finally(() => clearTimeout(timeoutId));
+    .catch(e => { clearTimeout(timeoutId); throw timedOut(e); });
 }
 
 function cleanMarkdown(text) {
@@ -68,32 +81,36 @@ const nf4 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 4, maximumFr
 const nf68 = new Intl.NumberFormat('en-US', { minimumFractionDigits: 6, maximumFractionDigits: 8 });
 const fmt = {
   price: (n) => {
-    if (!n) return '$0.00';
+    if (n == null || !Number.isFinite(Number(n))) return '—';
+    if (!n) return '0.00';
     if (n >= 1000) return nf0.format(n);
     if (n >= 1)    return nf2.format(n);
     if (n >= 0.01) return nf4.format(n);
     return nf68.format(n);
   },
   vol: (n) => {
+    if (n == null || !Number.isFinite(Number(n))) return '—';
     if (!n) return '$0';
     if (n >= 1e9) return `$${(n / 1e9).toFixed(2)}B`;
     if (n >= 1e6) return `$${(n / 1e6).toFixed(2)}M`;
     return `$${(n / 1e3).toFixed(2)}K`;
   },
   cap: (n) => {
+    if (n == null || !Number.isFinite(Number(n))) return '—';
     if (!n) return '$0';
     if (n >= 1e12) return `$${(n / 1e12).toFixed(2)}T`;
     if (n >= 1e9)  return `$${(n / 1e9).toFixed(2)}B`;
     return `$${(n / 1e6).toFixed(2)}M`;
   },
   change: (n) => {
+    if (n == null || !Number.isFinite(Number(n))) return '—';
     const v = n || 0;
     return `${v >= 0 ? '🟢' : '🔴'} ${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
   },
   time: () => new Date().toISOString().slice(0, 16).replace('T', ' '),
   tehran: () => new Date().toLocaleString('en-GB', { timeZone: 'Asia/Tehran', hour12: false, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' }),
   date: () => new Date().toISOString().slice(0, 10),
-  pct: (n) => `${n >= 0 ? '+' : ''}${(n || 0).toFixed(2)}%`,
+  pct: (n) => (n == null || !Number.isFinite(Number(n)) ? '—' : `${n >= 0 ? '+' : ''}${Number(n).toFixed(2)}%`),
 };
 
 function getBias(fearValue) {
@@ -140,4 +157,4 @@ async function hashPrompt(prompt) {
   return hashArray.map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
 }
 
-export { isAdmin, checkSecret, esc, fetchWithTimeout, cleanMarkdown, fmt, getBias, progressBar, getShortModelName, hashPrompt };
+export { isAdmin, checkSecret, esc, safeAIHtml, fetchWithTimeout, cleanMarkdown, fmt, getBias, progressBar, getShortModelName, hashPrompt };
