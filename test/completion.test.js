@@ -112,9 +112,9 @@ test('v6.1.34 null data, movers exclusions, futures and weekly', async () => {
   const { buildFutures } = await import('../src/posts.js'); const { buildRichWeekly } = await import('../src/rich.js');
   const old=globalThis.fetch;
   globalThis.fetch=async url=>String(url).includes('symbols=')?res([{symbol:'BTCUSDT',lastPrice:'10',priceChangePercent:'1',volume:'2'}]):res([
-    {symbol:'XAUTUSDT',lastPrice:'1',priceChangePercent:'50',quoteVolume:'9000000'},{symbol:'USDEUSDT',lastPrice:'1',priceChangePercent:'40',quoteVolume:'9000000'},{symbol:'BTCUSDT',lastPrice:'10',priceChangePercent:'2',quoteVolume:'9000000'}]);
+    {symbol:'XAUTUSDT',lastPrice:'1',priceChangePercent:'50',quoteVolume:'9000000'},{symbol:'USDEUSDT',lastPrice:'1',priceChangePercent:'40',quoteVolume:'9000000'},{symbol:'BTCUSDT',lastPrice:'10',priceChangePercent:'2',quoteVolume:'9000000'},...Array.from({length:9},(_,i)=>({symbol:`C${i}USDT`,lastPrice:'1',priceChangePercent:String(1-i),quoteVolume:'9000000'}))]);
   try { const c=(await getCoinsBinance())[0]; assert.equal(c.price_change_percentage_7d_in_currency,null); assert.equal(c.market_cap,null);
-    assert.deepEqual((await getTopGainersLosersBinance()).gainers.map(x=>x.symbol),['BTC']);
+    const movers=await getTopGainersLosersBinance(); assert.equal(movers.source,'Binance'); assert.equal(movers.gainers[0].symbol,'BTC'); assert.ok(![...movers.gainers,...movers.losers].some(x=>['XAUT','USDE'].includes(x.symbol)));
   } finally { globalThis.fetch=old; }
   const f=await buildFutures({BTCUSDT:{fundingRate:.01,openInterest:5e9,longShortRatio:null},ETHUSDT:{fundingRate:null,openInterest:null,longShortRatio:null}});
   assert.ok(f.includes('CoinGecko derivatives') && !f.includes('L/S') && !f.includes('ETH'));

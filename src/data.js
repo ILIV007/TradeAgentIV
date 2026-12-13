@@ -40,11 +40,16 @@ async function api(url, opts = {}, retries = 3) {
       }, 15000);
       if (!r.ok) {
         const txt = await r.text().catch(() => '');
-        throw new Error(`HTTP ${r.status} ${txt.slice(0, 100)}`);
+        const e = new Error(`HTTP ${r.status} ${txt.slice(0, 100)}`);
+        e.status = r.status;
+        throw e;
       }
       return await r.json();
     } catch (e) {
-      if (i === retries - 1) throw e;
+      // A 4xx (including 429) will not heal inside this tick. Retrying it
+      // only burns the free plan's 50-subrequest budget; the next scheduled
+      // tick is the honest retry. Network failures and 5xx may be transient.
+      if (i === retries - 1 || (e.status >= 400 && e.status < 500)) throw e;
       await new Promise((r) => setTimeout(r, 1000 * (i + 1)));
     }
   }
@@ -164,16 +169,17 @@ async function getTopGainersLosersBinance() {
         current_price: parseFloat(t.lastPrice),
         price_change_percentage_24h: parseFloat(t.priceChangePercent),
       }))
-      .filter(t => !MOVER_EXCLUDE.has(t.symbol))
+      .filter(t => !MOVER_EXCLUDE.has(t.symbol) && Number.isFinite(t.current_price) && t.current_price > 0 && Number.isFinite(t.price_change_percentage_24h))
       .sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h);
-    
-    if (!mapped.length) {
-      console.error('[API] Binance movers: no mapped coins found');
+
+    if (mapped.length < 10) {
+      console.error(`[API] Binance movers: only ${mapped.length} usable coins`);
       return null;
     }
-    
+
     console.log(`[API] Binance movers: ${mapped.length} market pairs mapped`);
     return {
+      source: 'Binance',
       gainers: mapped.slice(0, 5),
       losers: mapped.slice(-5).reverse(),
     };
@@ -190,11 +196,11 @@ async function getTopGainersLosersCG(env) {
   if (!key) return null;
   try {
     const data = await api(`${COINGECKO_BASE}/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=1&sparkline=false`, { headers: { 'x-cg-demo-api-key': key } });
-    const pool = (data || []).filter((c) => !MOVER_EXCLUDE.has((c.symbol || '').toUpperCase()) && c.price_change_percentage_24h != null);
+    const pool = (data || []).filter((c) => !MOVER_EXCLUDE.has((c.symbol || '').toUpperCase()) && Number.isFinite(c.current_price) && c.current_price > 0 && Number.isFinite(c.price_change_percentage_24h));
     if (pool.length < 20) return null;
     const sorted = [...pool].sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h);
     const norm = (c) => ({ symbol: (c.symbol || '').toUpperCase(), current_price: c.current_price, price_change_percentage_24h: c.price_change_percentage_24h });
-    return { gainers: sorted.slice(0, 5).map(norm), losers: sorted.slice(-5).reverse().map(norm) };
+    return { source: 'CoinGecko', gainers: sorted.slice(0, 5).map(norm), losers: sorted.slice(-5).reverse().map(norm) };
   } catch (e) { console.error('[API] CG movers fail:', e.message); return null; }
 }
 
@@ -215,7 +221,7 @@ async function getMarketChart(coinId, days, env) {
   const key = env.COINGECKO_API_KEY;
   if (!key) return null;
   try {
-    const data = await api(`${COINGECKO_BASE}/coins/${coinId}/market_chart?vs_currency=usd&days=${days}`, { headers: { 'x-cg-demo-api-key': key } });
+    const data = await api(`${COINGECKO_BASE}/coins/${coinId}/market_chart?vs_currency=usd&days=${days}`, { headers: { 'x-cg-demo-api-key': key } }, 1); // optional chart: never spend 18 subrequests on six dead charts
     const prices = data.prices;
     if (!prices || prices.length < 2) return null;
     const first = prices[0][1], last = prices[prices.length - 1][1];
@@ -261,10 +267,11 @@ async function getCgDerivativeRow(env, symbol) {
       cgDerivCache.promise ||= (async () => {
         const key = env?.COINGECKO_API_KEY;
         const rows = await api(`${COINGECKO_BASE}/derivatives?per_page=100&page=1`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1);
-        if (Array.isArray(rows)) cgDerivCache = { ts: Date.now(), rows, promise: null };
-        else cgDerivCache.promise = null;
+        // Negative-cache a malformed response too: sequential symbols and
+        // the futures job must not refetch the same dead list all tick.
+        cgDerivCache = { ts: Date.now(), rows: Array.isArray(rows) ? rows : [], promise: null };
         return cgDerivCache.rows;
-      })().catch((e) => { cgDerivCache.promise = null; throw e; });
+      })().catch((e) => { cgDerivCache = { ts: Date.now(), rows: [], promise: null }; throw e; });
       if (!(await cgDerivCache.promise)) return null;
     }
     return cgDerivCache.rows.find((r) => r.market === 'Binance (Futures)' && r.symbol === symbol && r.contract_type === 'perpetual') || null;
@@ -304,13 +311,13 @@ async function getGlobal(env) {
 async function getTrendingCG(env) {
   const key = env.COINGECKO_API_KEY;
   if (!key) return null;
-  return api(`${COINGECKO_BASE}/search/trending`, { headers: { 'x-cg-demo-api-key': key } });
+  return api(`${COINGECKO_BASE}/search/trending`, { headers: { 'x-cg-demo-api-key': key } }, 1);
 }
 
 async function getTrendingCMC(env) {
   const key = env.CMC_API_KEY;
   if (!key) return null;
-  const data = await api(`${CMC_BASE}/cryptocurrency/trending/latest?limit=10`, { headers: { 'X-CMC_PRO_API_KEY': key } });
+  const data = await api(`${CMC_BASE}/cryptocurrency/trending/latest?limit=10`, { headers: { 'X-CMC_PRO_API_KEY': key } }, 1);
   return { coins: (data.data || []).map(c => ({ item: { symbol: c.symbol, name: c.name, market_cap_rank: c.cmc_rank || '?' } })) };
 }
 
@@ -338,28 +345,32 @@ function fngClassification(sentiment) {
 }
 
 async function fngYesterday(env, todayValue) {
-  // Returns yesterday's value (or null) and stores today's for tomorrow.
-  // Idempotent within a day: the roll happens only when the stored day
-  // differs from today (fmt.date() is the UTC day, same as the codebase's
-  // other day keys).
+  // CoinGecko revises the index intraday at irregular times (Dec 13:
+  // 15 at UTC rollover, 12 by 03:31Z). The displayed value follows the
+  // revision, so the same-day cache must too — otherwise tomorrow rolls
+  // the stale first-of-day value into "yesterday". A cached value is
+  // yesterday only when its date really is yesterday.
   if (!env?.ALERTS_KV) return null;
   const today = fmt.date();
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
   const stored = await kvGetJSON(env, FNG_TODAY_KEY);
   if (stored?.date === today) {
+    if (stored.value !== todayValue) await kvPutJSON(env, FNG_TODAY_KEY, { value: todayValue, date: today }, 2 * 86400);
     const yday = await kvGetJSON(env, FNG_YDAY_KEY);
-    return yday?.value ?? null;
+    return yday?.date === yesterday ? yday.value ?? null : null;
   }
-  if (stored?.value != null) await kvPutJSON(env, FNG_YDAY_KEY, { value: stored.value, date: stored.date }, 2 * 86400);
+  const ydayValue = stored?.date === yesterday ? stored.value ?? null : null;
+  if (ydayValue != null) await kvPutJSON(env, FNG_YDAY_KEY, { value: ydayValue, date: yesterday }, 2 * 86400);
   await kvPutJSON(env, FNG_TODAY_KEY, { value: todayValue, date: today }, 2 * 86400);
-  return stored?.value ?? null;
+  return ydayValue;
 }
 
-async function getFearGreed(env = null, globalData = null) {
+async function getFearGreed(env = null, globalData = undefined) {
   // Primary: CoinGecko /global — from the already-fetched global response
   // when the caller has it (zero extra fetches), else one direct fetch.
   let fng = globalData?.data?.fear_and_greed_index || null;
   let updatedAt = globalData?.data?.updated_at || null;
-  if (!fng && env) {
+  if (!fng && env && globalData === undefined) { // null means the caller already tried /global this tick
     try {
       const g = await getGlobalCG(env);
       fng = g?.data?.fear_and_greed_index || null;
@@ -375,7 +386,7 @@ async function getFearGreed(env = null, globalData = null) {
   }
   // Fallback only: Alternative.me (today + yesterday in one call).
   try {
-    const alt = await api(FNG_URL);
+    const alt = await api(FNG_URL, {}, 1);
     if (alt?.data?.[0]) return alt;
   } catch (e) { console.error('[API] F&G fallback fail:', e.message); }
   return null;

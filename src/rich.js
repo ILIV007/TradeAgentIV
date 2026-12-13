@@ -63,9 +63,9 @@ function buildRichSnapshot(coins, source = '', ctx = null, lang = 'en') {
   const tier2 = coins.filter((c) => COINS[c.id]?.tier === 2);
   const tier3 = coins.filter((c) => COINS[c.id]?.tier === 3);
   const btc = coins.find((c) => c.id === 'bitcoin');
-  const moodKey = !btc ? '' : btc.price_change_percentage_24h >= 1 ? 'risk-on' : btc.price_change_percentage_24h <= -1 ? 'risk-off' : Math.abs(btc.price_change_percentage_24h) < 0.3 ? 'flat and indecisive' : 'mixed';
+  const moodKey = !Number.isFinite(btc?.price_change_percentage_24h) ? '' : btc.price_change_percentage_24h >= 1 ? 'risk-on' : btc.price_change_percentage_24h <= -1 ? 'risk-off' : Math.abs(btc.price_change_percentage_24h) < 0.3 ? 'flat and indecisive' : 'mixed';
   const mood = t.mood[moodKey] || moodKey;
-  const verdict = btc ? (lang === 'fa' ? `${mood} — BTC $${fmt.price(btc.current_price)}` : `BTC $${fmt.price(btc.current_price)} — ${mood}`) : t.snapshot;
+  const verdict = btc ? (mood ? (lang === 'fa' ? `${mood} — BTC $${fmt.price(btc.current_price)}` : `BTC $${fmt.price(btc.current_price)} — ${mood}`) : `BTC $${fmt.price(btc.current_price)}`) : t.snapshot;
   const green = coins.filter((c) => c.price_change_percentage_24h > 0).length;
   const chart = chartUrl(ctx?.btcSpark);
 
@@ -105,8 +105,8 @@ function buildRichMorningBrief(s, dateStr, lang = 'en') {
   const lv = sparkLevels(s.btcSpark);
   const coinRow = (c) => `<tr><td><b>${esc(COINS[c.id]?.symbol || c.id)}</b></td><td>$${fmt.price(c.current_price)}</td><td>${pct(c.price_change_percentage_24h)}</td><td>${pct(c.price_change_percentage_7d_in_currency)}</td></tr>`;
   const majors = ['bitcoin', 'ethereum', 'solana'].map((id) => s.prices.find((c) => c.id === id)).filter(Boolean);
-  const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
-  const movers = [...sorted.slice(0, 3), ...sorted.slice(-3).reverse()];
+  const sorted = s.prices.filter((c) => Number.isFinite(c.price_change_percentage_24h)).sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h);
+  const movers = [...new Map([...sorted.slice(0, 3), ...sorted.slice(-3).reverse()].map((c) => [c.id, c])).values()];
   const green = s.prices.filter((c) => c.price_change_percentage_24h > 0).length;
   let h = `<h2>🌅 ${t.brief} — ${esc(dateStr)}</h2>`;
   h += `<p><i>${regimeLine(s, lang)}</i></p>`;
@@ -188,7 +188,7 @@ function buildRichWeekly(s, week, lang = 'en') {
   h += `<details><summary>${t.allCoins} ${sorted.length} ${t.allCoinsTail}</summary><table bordered striped compact><tr><th>${t.coin}</th><th>${t.price}</th><th>7d</th></tr>${sorted.map(row).join('')}</table></details>`;
   const sc = week.scorecard;
   if (sc && sc.posts > 0) {
-    h += `<table bordered striped compact><caption>${t.scorecardCap}</caption><tr><th>${t.scCase}</th><th>${t.scTrig}</th><th>${t.scFollow}</th></tr><tr><td>⚪ ${t.caseBase}</td><td>${sc.baseFired}/${sc.posts}</td><td>—</td></tr><tr><td>🟢 ${t.caseBull}</td><td>${sc.bullFired}</td><td>${sc.bullHit} ${t.scHeld}</td></tr><tr><td>🔴 ${t.caseBear}</td><td>${sc.bearFired}</td><td>${sc.bearHit} ${t.scHeld}</td></tr></table>`;
+    h += `<table bordered striped compact><caption>${t.scorecardCap}</caption><tr><th>${t.scCase}</th><th>${t.scTrig}</th><th>${t.scFollow}</th></tr><tr><td>⚪ ${t.caseBase}</td><td>${sc.baseFired}/${sc.posts}</td><td>—</td></tr><tr><td>🟢 ${t.caseBull}</td><td>${sc.bullFired}</td><td>${sc.bullHit} ${t.scHeld}${sc.bullUngraded ? ` · ${sc.bullUngraded} ${t.scUngraded}` : ''}</td></tr><tr><td>🔴 ${t.caseBear}</td><td>${sc.bearFired}</td><td>${sc.bearHit} ${t.scHeld}${sc.bearUngraded ? ` · ${sc.bearUngraded} ${t.scUngraded}` : ''}</td></tr></table>`;
   } else {
     h += `<p><i>${t.scorecardEmpty}</i></p>`;
   }
@@ -239,7 +239,7 @@ function buildRichMovers(gl, lang = 'en') {
   h += `<h2>🚀 ${t.moversRich}</h2>`;
   if (gainers.length) h += `<table bordered striped compact><caption>🔥 ${t.topGainers}</caption><tr><th>${t.coin}</th><th>${t.price}</th><th>24h</th></tr>${gainers.map(row).join('')}</table>`;
   if (losers.length) h += `<table bordered striped compact><caption>🧊 ${t.topLosers}</caption><tr><th>${t.coin}</th><th>${t.price}</th><th>24h</th></tr>${losers.map(row).join('')}</table>`;
-  h += `<p><i>${t.moversNote}</i></p>`;
+  h += `<p><i>${t.moversNote}${gl.source ? ` (${esc(gl.source)})` : ''}</i></p>`;
   return h + footerRich(lang);
 }
 
@@ -277,6 +277,7 @@ function buildRichAIAnalysis(aiResult, today, emotion, lang = 'en') {
   let h = `<h2>🧠 ${T.aiIntel}</h2>`;
   h += `<p>${emo.emoji} <b>${T.marketState}: ${emo.state}</b> · ${emo.color} ${T.intensity}: ${emo.intensity}/100 · ${esc(t.mode || 'Normal')} ${T.mode}</p>`;
   h += `<p><i>${esc(t.date || '')} · ${esc(getShortModelName(aiResult.source))}</i></p>`;
+  if (t.notice) h += `<p><i>${esc(t.notice)}</i></p>`;
   const HEAD = /^<b>(Market Overview|Bullish Factors|Bearish Factors|Risk Factors|Sector Rotation|Tomorrow Watchlist|Conclusion)<\/b>\s*/;
   for (const part of englishText.split(/\n\s*\n/).map((x) => x.trim()).filter(Boolean)) {
     const hm = part.match(HEAD);

@@ -88,6 +88,7 @@ test('movers source is market-wide (Binance, volume-filtered, no leveraged/stabl
     { symbol: 'BTCUPUSDT', lastPrice: '10', priceChangePercent: '99', quoteVolume: '50000000' },
     { symbol: 'TINYUSDT', lastPrice: '1', priceChangePercent: '500', quoteVolume: '100' },
     { symbol: 'ETHUSDT', lastPrice: '2300', priceChangePercent: '-7', quoteVolume: '400000000' },
+    ...Array.from({ length: 7 }, (_, i) => ({ symbol: `C${i}USDT`, lastPrice: '1', priceChangePercent: String(3 - i), quoteVolume: '20000000' })),
   ];
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: true, json: async () => payload });
@@ -543,7 +544,7 @@ test('v6 scorecard: triggers and follow-through are graded from the price path',
     { kind: 'BULL', lean: 'UP', level: 81500, side: 'ABOVE' },
     { kind: 'BEAR', lean: 'DOWN', level: 76800, side: 'BELOW' },
   ] };
-  const pathUp = [{ ts: t0 + 3600000, btc: 79000 }, { ts: t0 + 7200000, btc: 82000 }, { ts: t0 + 90000000, btc: 83500 }];
+  const pathUp = [{ ts: t0 + 3600000, btc: 79000 }, { ts: t0 + 7200000, btc: 82000 }, { ts: t0 + 93600000, btc: 83500 }];
   const sc = evaluateScorecard([rec], pathUp);
   assert.equal(sc.posts, 1); assert.equal(sc.bullFired, 1); assert.equal(sc.bullHit, 1); assert.equal(sc.baseFired, 0);
   const pathFlat = [{ ts: t0 + 3600000, btc: 78000 }, { ts: t0 + 90000000, btc: 77500 }];
@@ -807,7 +808,7 @@ function stateDataRoute(u, coins) {
   if (u.includes('deribit.com') || u.includes('mempool.space')) throw new Error('dead source');
   if (u.includes('/coins/markets')) return coins;
   if (u.includes('/global')) return { data: { total_market_cap: { usd: 3e12 }, total_volume: { usd: 1e11 }, market_cap_percentage: { btc: 57.5 } } };
-  if (u.includes('market_chart')) return { prices: Array.from({ length: 50 }, (_, i) => [i, 100 + i]) };
+  if (u.includes('market_chart')) return { prices: Array.from({ length: 50 }, (_, i) => [i, 80 + i]) };
   if (u.includes('alternative.me')) return { data: [{ value: '60', value_classification: 'Greed' }, { value: '55', value_classification: 'Greed' }] };
   if (u.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
   if (u.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
@@ -816,8 +817,7 @@ function stateDataRoute(u, coins) {
   return {};
 }
 
-// Grounded in the stub state above: BTC $100, spark range $100–$149 (24h low
-// $126), dominance 57.5, F&G 60 (yday 55), stablecoin supply $200, TVL $150.
+// Grounded in the stub state above: BTC $100, spark range $80–$129, dominance 57.5, F&G 60 (yday 55), stablecoin supply $200, TVL $150.
 const flagshipE2EDraft = `===VERDICT===
 Bitcoin is range-bound at $100 with greed firm at 60 — a quiet, orderly tape.
 ===OVERVIEW===
@@ -825,30 +825,30 @@ BTC trades at $100, up 1% on the day and 2% on the week. Fear and Greed sits at 
 ===DRIVERS===
 1. Sentiment rebuilding — Fear and Greed at 60, up from 55 yesterday
 2. Stable dominance — BTC dominance holds at 57.5% with price at $100
-3. Calm leverage — funding is near zero and the $100 to $149 spark range stays orderly
+3. Calm leverage — funding is near zero and the $80 to $129 spark range stays orderly
 ===SCENARIOS===
 ===SCENARIO:BASE===
 Lean: FLAT
 Level: NONE
 Side: NONE
-Text: While BTC holds near $100 inside the $100 to $149 range, the sideways structure persists and moves stay shallow.
+Text: While BTC holds near $100 inside the $80 to $129 range, the sideways structure persists and moves stay shallow.
 ===SCENARIO:BULL===
 Lean: UP
-Level: 149
+Level: 129
 Side: ABOVE
-Text: A close above $149, the recent spark high, would break the range top and invite momentum buyers.
+Text: A close above $129, the recent spark high, would break the range top and invite momentum buyers.
 ===SCENARIO:BEAR===
 Lean: DOWN
-Level: 126
+Level: 80
 Side: BELOW
-Text: A break below $126, the recent 24h low zone, would signal the range is failing.
+Text: A break below $80, the recent spark low, would signal the range is failing.
 ===WATCH===
 The next high-impact macro print is the one event that matters for the range.
 ===INVALIDATION===
-A daily close above $149 or below $126 invalidates the range read.
+A daily close above $129 or below $80 invalidates the range read.
 ===PERSIAN===
 حکم: بیت‌کوین روی $100 در محدوده‌ای آرام نوسان می‌کند
-سطوح: حمایت $126 و مقاومت $149 سطوح کلیدی‌اند
+سطوح: حمایت $80 و مقاومت $129 سطوح کلیدی‌اند
 سناریو: سناریوی پایه ادامه نوسان نزدیک $100 است
 مراقبت: رویداد ماکروی بعدی مهم‌ترین محرک پیش روست`;
 
@@ -1228,7 +1228,7 @@ test('v6.1.10 PV copy: manual /sendflagship also delivers the channel post to th
   try {
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'or', COINGECKO_API_KEY: 'cg', ALERTS_KV: makeKVStub() };
     const update = { update_id: 1, message: { message_id: 1, chat: { id: 999 }, from: { id: 999 }, text: '/sendflagship' } };
-    const res = await worker.fetch(new Request('https://worker/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update) }), env, { waitUntil: () => {} });
+    let done; const res = await worker.fetch(new Request('https://worker/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(update) }), env, { waitUntil: (p) => { done = p; } }); await done;
     assert.equal(res.status, 200);
     const channelPost = tg.find((b) => b.method === 'sendRichMessage' && String(b.chat_id) === '-100123');
     assert.ok(channelPost, 'flagship must post to the channel');

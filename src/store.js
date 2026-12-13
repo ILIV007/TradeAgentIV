@@ -1,4 +1,5 @@
 // TradeAgent IV — KV storage: snapshots, config, user state, dedup.
+import { safeReportText } from './reports.js';
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 13. SNAPSHOT & CONFIG KV
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -82,7 +83,7 @@ async function setUserState(env, userId, value, ttl = null) {
 }
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-// 14. DEDUP — v3 FIX (10min Gap + 5min Lock + Race-Proof)
+// 14. DEDUP — 10min gap + renewed best-effort KV lock (KV is not CAS)
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 const DEDUP_SKIPPED = 'dedup-skipped';
@@ -94,33 +95,58 @@ function sendOutcome(res) {
   return list.some((r) => r?.result?.message_id || r?._messages?.some((m) => m?.result?.message_id)) ? 'sent' : 'unknown';
 }
 
-async function dedupSend(env, type, fn) {
+async function recordProductRun(env, type, outcome, result = null, error = null) {
+  try {
+    const ts = Date.now();
+    const list = Array.isArray(result) ? result : result ? [result] : [];
+    const messageIds = list.flatMap((r) => [r?.result?.message_id, ...(r?._messages || []).map((m) => m?.result?.message_id)]).filter(Boolean);
+    await kvPutJSON(env, `product:run:${new Date(ts).toISOString()}:${type}`, {
+      ts, type, outcome, message_ids: [...new Set(messageIds)],
+      error: error ? safeReportText(error.message || error, 300) : null,
+    }, 30 * 86400);
+  } catch {}
+}
+
+async function dedupSend(env, type, fn, { lockMs = 300000, renewMs = 60000 } = {}) {
   if (!env.ALERTS_KV) { console.log(`[DEDUP] KV not available, running ${type}`); return await fn(); }
-  const key = `dedup:send:${type}`, lockKey = `dedup:lock:${type}`, now = Date.now();
-  const token = globalThis.crypto?.randomUUID?.() || `${now}-${Math.random()}`;
-  const freshStamp = async () => { const v = await env.ALERTS_KV.get(key); return v && now - parseInt(v) < 600000; };
+  const key = `dedup:send:${type}`, lockKey = `dedup:lock:${type}`;
+  const token = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`;
+  const freshStamp = async () => { const v = await env.ALERTS_KV.get(key); return v && Date.now() - parseInt(v) < 600000; };
   const readLock = async () => { const v = await env.ALERTS_KV.get(lockKey); if (!v) return null; try { return JSON.parse(v); } catch { return { ts: parseInt(v), token: null }; } };
-  if (await freshStamp()) return DEDUP_SKIPPED;
+  const writeLock = () => env.ALERTS_KV.put(lockKey, JSON.stringify({ ts: Date.now(), token }), { expirationTtl: Math.max(60, Math.ceil(lockMs / 1000)) });
+  const deleteOwnLock = async () => { const current = await readLock(); if (!current?.token || current.token === token) await env.ALERTS_KV.delete(lockKey); };
+  const skipped = async () => { await recordProductRun(env, type, 'dedup_skipped'); return DEDUP_SKIPPED; };
+  if (await freshStamp()) return await skipped();
   const lock = await readLock();
-  if (lock?.ts && now - lock.ts < 300000) return DEDUP_SKIPPED; // best-effort: KV is not CAS
-  await env.ALERTS_KV.put(lockKey, JSON.stringify({ ts: now, token }), { expirationTtl: 300 });
-  if (await freshStamp()) { try { await env.ALERTS_KV.delete(lockKey); } catch {} return DEDUP_SKIPPED; }
+  if (lock?.ts && Date.now() - lock.ts < lockMs) return await skipped(); // best-effort: KV is not CAS
+  await writeLock();
+  if (await freshStamp()) { try { await deleteOwnLock(); } catch {} return await skipped(); }
+  // Slow AI / Send All can outlive five minutes. Renew only our own lock;
+  // a successor's token is never refreshed or deleted by this run.
+  const renewal = setInterval(async () => {
+    try { if ((await readLock())?.token === token) await writeLock(); } catch {}
+  }, renewMs);
+  renewal?.unref?.();
   let result;
   try { result = await fn(); }
   catch (e) {
+    clearInterval(renewal);
     // A partial chunked post is already live: stamp it like a send, or the
     // next attempt duplicates the chunks that landed.
-    try { if (e?._messages?.length) await env.ALERTS_KV.put(key, now.toString(), { expirationTtl: 900 }); } catch {}
-    try { await env.ALERTS_KV.delete(lockKey); } catch {}
+    try { if (e?._messages?.length) await env.ALERTS_KV.put(key, String(Date.now()), { expirationTtl: 900 }); } catch {}
+    try { await deleteOwnLock(); } catch {}
+    await recordProductRun(env, type, e?.partial ? 'partial' : 'failed', e?._messages || null, e);
     throw e;
   }
+  clearInterval(renewal);
   // The post may already be live: bookkeeping failure must never turn it
   // into a reported no-post or invite an immediate duplicate retry here.
+  // Stamp completion, not start, so a long job keeps its full 10min gap.
   try {
-    if (result && !(Array.isArray(result) && !result.length)) await env.ALERTS_KV.put(key, now.toString(), { expirationTtl: 900 });
-    const current = await readLock();
-    if (!current?.token || current.token === token) await env.ALERTS_KV.delete(lockKey);
+    if (result && !(Array.isArray(result) && !result.length)) await env.ALERTS_KV.put(key, String(Date.now()), { expirationTtl: 900 });
+    await deleteOwnLock();
   } catch (e) { console.error(`[DEDUP] post-send bookkeeping for ${type} failed:`, e.message); }
+  await recordProductRun(env, type, sendOutcome(result), result);
   return result;
 }
 export { storeSnapshot, getSnapshot, getConfig, setConfig, getUserState, setUserState, DEDUP_SKIPPED, dedupSend, sendOutcome, putMarketState, getMarketState, kvGetJSON, kvPutJSON };

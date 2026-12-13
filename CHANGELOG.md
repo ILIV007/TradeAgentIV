@@ -5,9 +5,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [6.1.35] — 2026-12-13
 
-### Fixed — macro calendar source replaced, actual flash still dormant
+### Fixed — macro calendar replaced and complete current audit
 
 ForexFactory's undocumented feed was intermittent from the Worker, had no last-good cache or stored HTTP status, and carried no actual field. The calendar now uses the documented free/keyless ShowMyTrades public API (14 days, all impacts, attribution on the post), adapted to the existing Tehran-day macro shape. A KV cache serves ticks for an hour, a labelled last-good calendar may be used for at most 18 hours after a source failure, and exact HTTP/network/parse errors are stored in KV and shown in the precise admin skip report. Actuals are stripped from public state: high-impact prints are recorded only as KV evidence, and Macro Watch/Event Flash stay dormant until one real actual is verified live. Cron patterns are unchanged.
+
+
+The same-day complete audit also fixes the Fear & Greed cache (CoinGecko revises intraday; `fng:today` now follows the revision and a gap never presents an older value as yesterday), empty/backwards or already-triggered flagship scenarios (including honest NONE when no far-side bound exists), Tehran macro times and K/M/B/T grounding, and custom AI grounding without the legacy format trap. Dead price APIs no longer kill macro/trending; 4xx and optional-source retries no longer burn the subrequest budget; derivatives failures are negative-cached; news keeps a 36-hour last-good merge with near-duplicate detection; dedup locks renew and stamp completion; webhooks acknowledge immediately with an update-id guard; every dedup product leaves a 30-day KV run record. Null market data never renders as zero/flat, OI deltas require a recent previous state, weekly follow-through can be ungraded, cancelled macro events are not resurrected, classic calendar/movers/resend/Send All/alert outcomes are truthful, and OpenRouter completion preserves later-model reserve.
 
 ## [6.1.34] — 2026-12-12
 

@@ -43,8 +43,8 @@ function realizedVol(points) {
 
 async function getMempool() {
   const [fees, hr] = await Promise.all([
-    safe('mempool fees', () => api('https://mempool.space/api/v1/fees/recommended')),
-    safe('mempool hashrate', () => api('https://mempool.space/api/v1/mining/hashrate/3d')),
+    safe('mempool fees', () => api('https://mempool.space/api/v1/fees/recommended', {}, 1)),
+    safe('mempool hashrate', () => api('https://mempool.space/api/v1/mining/hashrate/3d', {}, 1)),
   ]);
   return {
     feeFast: fees?.fastestFee ?? null,
@@ -62,7 +62,7 @@ async function getDefi(env) {
   const key = env?.COINGECKO_API_KEY;
   const chart = (id) => safe(`stable ${id}`, () => api(`${COINGECKO_BASE}/coins/${id}/market_chart?vs_currency=usd&days=7`, key ? { headers: { 'x-cg-demo-api-key': key } } : {}, 1));
   const [chains, usdt, usdc] = await Promise.all([
-    safe('defillama chains', () => api('https://api.llama.fi/v2/chains')), chart('tether'), chart('usd-coin'),
+    safe('defillama chains', () => api('https://api.llama.fi/v2/chains', {}, 1)), chart('tether'), chart('usd-coin'),
   ]);
   const tvl = Array.isArray(chains) ? chains.reduce((a, c) => a + (c.tvl || 0), 0) : null;
   let nowCap = 0, prevCap = 0;
@@ -123,12 +123,16 @@ async function getMacro(env) {
     return cached && now - cached.fetchedAt <= MACRO_LAST_GOOD_MS ? macroShape(cached.events, cached.fetchedAt, true, now) : null;
   }
 
-  // The feed starts 6h in the past: retain today's already-passed cached
-  // events (fresh rows win by id), but never retain cached future rows,
-  // which may have been moved or cancelled upstream.
+  // The feed starts 6h in the past: retain only recent-cache events from
+  // today that are older than that window. An event inside the fresh
+  // window but absent upstream may have been moved or cancelled, and a
+  // future cached row is never retained for the same reason.
   const today = new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+  const retained = cached && now - cached.fetchedAt <= MACRO_LAST_GOOD_MS
+    ? cached.events.filter((e) => e.ts < now - 6 * 3600000 && new Date(e.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }) === today)
+    : [];
   const byId = new Map();
-  for (const e of [...(cached?.events || []).filter((e) => e.ts <= now && new Date(e.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }) === today), ...events])
+  for (const e of [...retained, ...events])
     byId.set(e.id || `${e.title}|${e.ts}`, e);
   const merged = [...byId.values()].sort((a, b) => a.ts - b.ts);
   await kvPutJSON(env, 'macro:cache:v1', { fetchedAt: now, generatedAt: data.generated_at || null, events: merged });
@@ -190,7 +194,7 @@ function newsTopics(title) {
 // RSS titles arrive with HTML entities (&#39; in the Dec 5 21:00 state).
 const decodeEntities = (t) => t.replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
 
-async function getNews() {
+async function getNews(env = null) {
   const items = [];
   await Promise.all(NEWS_FEEDS.map(async ([src, url]) => {
     try {
@@ -209,10 +213,21 @@ async function getNews() {
   // skew is not future-dating). Dedup the same story across feeds by
   // normalized title before the per-topic cap.
   const now = Date.now();
-  const seen = new Set();
-  const fresh = items.filter((it) => it.ts <= now + 10 * 60000 && now - it.ts <= 36 * 3600000)
-    .sort((a, b) => b.ts - a.ts)
-    .filter((it) => { const k = it.title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); if (seen.has(k)) return false; seen.add(k); return true; });
+  // Last-good merge: one dead RSS feed must not erase its still-fresh
+  // headlines from the next flagship (Dec 13 counts swung 9 to 1).
+  const cached = env ? (await kvGetJSON(env, 'news:lastGood')) || [] : [];
+  const words = (t) => new Set(String(t).toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ').filter((w) => w.length > 2));
+  const amount = (t) => { const m = String(t).match(/\$\s?(\d+(?:\.\d+)?)\s?([kmb])\b/i); return m ? Number(m[1]) * { k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] : null; };
+  const sameStory = (a, b) => {
+    const wa = words(a.title), wb = words(b.title);
+    const common = [...wa].filter((w) => wb.has(w)).length;
+    if (common / Math.max(1, new Set([...wa, ...wb]).size) >= 0.65) return true;
+    const x = amount(a.title), y = amount(b.title);
+    return x && y && Math.abs(x - y) / Math.max(x, y) <= 0.02 && /hack|exploit|breach|drain/i.test(a.title) && /hack|exploit|breach|drain/i.test(b.title);
+  };
+  const fresh = [];
+  for (const it of [...items, ...cached].filter((it) => it?.title && it.ts <= now + 10 * 60000 && now - it.ts <= 36 * 3600000).sort((a, b) => b.ts - a.ts))
+    if (!fresh.some((x) => sameStory(x, it))) fresh.push(it);
   // Dec 5 21:00: the 8 freshest matches were one cluster (quantum x3) and
   // crowded out other stories. Cap each topic at 2.
   const perTopic = {};
@@ -229,13 +244,15 @@ async function getNews() {
   const shown = [...watch];
   for (const it of capped) { if (shown.length >= 8) break; if (!shown.includes(it)) shown.push(it); }
   shown.sort((a, b) => b.ts - a.ts);
-  return [...shown, ...capped.filter((it) => !shown.includes(it))].slice(0, 12);
+  const result = [...shown, ...capped.filter((it) => !shown.includes(it))].slice(0, 12);
+  if (env && result.length) await kvPutJSON(env, 'news:lastGood', result, 36 * 3600);
+  return result;
 }
 
 async function getBtcSpark(env) {
   const key = env.COINGECKO_API_KEY;
   if (!key) return null;
-  const data = await api(`${COINGECKO_BASE}/coins/bitcoin/market_chart?vs_currency=usd&days=7`, { headers: { 'x-cg-demo-api-key': key } });
+  const data = await api(`${COINGECKO_BASE}/coins/bitcoin/market_chart?vs_currency=usd&days=7`, { headers: { 'x-cg-demo-api-key': key } }, 1);
   const prices = (data?.prices || []).map((p) => p[1]);
   if (prices.length < 8) return null;
   const step = Math.max(1, Math.floor(prices.length / 200));
@@ -290,7 +307,7 @@ async function buildMarketState(env, prev = null) {
     safe('mempool', getMempool),
     safe('defillama', () => getDefi(env)),
     safe('macro', () => getMacro(env)),
-    safe('news', getNews),
+    safe('news', () => getNews(env)),
     safe('btc spark', () => getBtcSpark(env)),
   ]);
 
@@ -301,8 +318,11 @@ async function buildMarketState(env, prev = null) {
   const oiUsd = futBtc?.openInterest ?? null;
   const rv = deribit?.dvol == null ? realizedVol(btcSpark) : null;
   const prevOi = prev?.derivatives?.oiUsd ?? null;
+  const builtAt = Date.now();
+  const prevAgeMs = Number.isFinite(prev?.ts) ? builtAt - prev.ts : null;
+  const recentPrev = prevAgeMs != null && prevAgeMs > 0 && prevAgeMs <= 2 * 3600000;
   const s = {
-    ts: Date.now(),
+    ts: builtAt,
     source,
     prices: data,
     global: {
@@ -320,7 +340,8 @@ async function buildMarketState(env, prev = null) {
       fundingEth: futEth?.fundingRate ?? null,
       fundingSol: futSol?.fundingRate ?? null,
       oiUsd,
-      oiDeltaPct: oiUsd && prevOi ? ((oiUsd - prevOi) / prevOi) * 100 : null,
+      oiDeltaPct: recentPrev && oiUsd && prevOi ? ((oiUsd - prevOi) / prevOi) * 100 : null,
+      oiDeltaHours: recentPrev && oiUsd && prevOi ? prevAgeMs / 3600000 : null,
       dvol: deribit?.dvol ?? rv,
       dvolKind: deribit?.dvol != null ? 'DVOL' : (rv != null ? 'RV7d' : null),
     },

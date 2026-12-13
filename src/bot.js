@@ -3,13 +3,13 @@ import { VERSION, COINS, TIER_1, TIER_2, TIER_3, AI_MODES, SCENARIOS, FOOTER, AL
 import { esc, fmt, isAdmin } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getCoinsCG, getCoinsBinance, getBinanceFutures, getTopGainersLosers } from './data.js';
 import { testGeminiConnection, getAIAnalysis, buildFlagshipPrompt, validateFlagship, getLastAIRunDiagnostics, aiDiagnosticsDetails } from './ai.js';
-import { makeRunContext, formatAdminReport } from './reports.js';
+import { makeRunContext, formatAdminReport, formatTehran } from './reports.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildFlagshipClassic } from './posts.js';
 import { buildRichFlagship, buildRichAIAnalysis } from './rich.js';
 import { footerClassic } from './i18n.js';
 import { sendMessage, sendRich, editMessage, answerCallback, copyToAdmin, mainKeyboard, getAdminInline, aiModeInline, scenarioInline, alertsInline } from './telegram.js';
-import { getConfig, setConfig, getUserState, setUserState, sendOutcome, kvGetJSON } from './store.js';
-import { getAllAlertStates, getAlertState, setAlertState, getLang, trendingPriceMap, sendChannelPrice, sendChannelVolume, sendChannelDaily, sendChannelTrending, sendChannelFng, sendChannelAI, sendChannelFutures, sendChannelMovers, sendChannelAll, sendChannelMorningBrief, sendChannelFlagship, sendChannelWeekly, sendChannelMacroCalendar, getFreshState } from './senders.js';
+import { getConfig, setConfig, getUserState, setUserState, sendOutcome, kvGetJSON, dedupSend } from './store.js';
+import { getAllAlertStates, getAlertState, setAlertState, getLang, trendingPriceMap, sendChannelPrice, sendChannelVolume, sendChannelDaily, sendChannelTrending, sendChannelFng, sendChannelAI, sendChannelFutures, sendChannelMovers, sendChannelAll, sendChannelMorningBrief, sendChannelFlagship, sendChannelWeekly, sendChannelMacroCalendar, getFreshState, sendStickerBeforeAnalysis, deleteOrphanSticker } from './senders.js';
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 21. BOT HANDLERS
@@ -453,7 +453,16 @@ async function processWebhook(update, env, ctx) {
           if (payload?.aiResult && payload?.today && payload.ts && Date.now() - payload.ts <= 86400000) {
             const age = ((Date.now() - payload.ts) / 3600000).toFixed(1);
             const lang = payload.lang || await getLang(env);
-            const sent = await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichAIAnalysis(payload.aiResult, payload.today, payload.emotion, lang), () => buildAIAnalysis(payload.aiResult, payload.today, payload.emotion, lang), null, lang);
+            const run = makeRunContext('resend AI analysis', { startedTs: webhookStartedTs });
+            const notice = lang === 'fa'
+              ? `بازارسال تحلیل — تولید اصلی: ${formatTehran(payload.ts).slice(0, 16)} تهران (${age} ساعت پیش)`
+              : `Resent analysis — originally generated ${formatTehran(payload.ts).slice(0, 16)} Asia/Tehran (${age}h ago)`;
+            const today = { ...payload.today, notice };
+            const sent = await dedupSend(env, 'resend_ai', async () => {
+              const stickerId = await sendStickerBeforeAnalysis(env, run);
+              try { return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichAIAnalysis(payload.aiResult, today, payload.emotion, lang), () => buildAIAnalysis(payload.aiResult, today, payload.emotion, lang), null, lang); }
+              catch (e) { await deleteOrphanSticker(env, stickerId, e); throw e; }
+            });
             await copyToAdmin(env, sent);
             await sendMessage(env, chatId, `${outcomeText(sent)} Analysis age: ${age}h.`);
           } else {
