@@ -631,7 +631,10 @@ async function sendChannelWeekly(env, shared = null) {
   });
 }
 
-const macroKey = (e) => `${e.title}|${e.ts}`;
+const macroKey = (e) => e.id || `${e.title}|${e.ts}`;
+// Calendar-only ship: watch/flash stay dormant until one real high-impact
+// ShowMyTrades actual is verified live (evidence lands in KV, never posted).
+const MACRO_WATCH_FLASH_ENABLED = false;
 
 async function checkMacroEvents(env, shared = null, run = makeRunContext('macro watcher')) {
   ensureChannel(env);
@@ -641,12 +644,12 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
   // calendar (buildMarketState fetched it); re-fetching it here cost
   // ~1.5-2ms of parse per tick. Only fetch when no shared state was given
   // (e.g. the manual /admin watch trigger).
-  const macro = shared ? shared.macro : await getMacroEvents().catch(() => null);
+  const macro = shared ? shared.macro : await getMacroEvents(env).catch(() => null);
   const now = Date.now();
   const markers = (await kvGetJSON(env, 'watch:markers')) || { watched: [], flashed: [], spikeDay: '' };
   const saveMarkers = () => kvPutJSON(env, 'watch:markers', { watched: markers.watched.slice(-30), flashed: markers.flashed.slice(-30), spikeDay: markers.spikeDay });
   const pollOrNotify = async (label, question, options) => { try { await sendPoll(env, env.TELEGRAM_CHANNEL_ID, question, options); } catch (e) { await notifyAdmin(env, formatAdminReport({ title: 'Poll failed', run: childRun(run, label), outcome: 'partial; channel post sent, poll missing', details: [`error: ${e.message}`] })); } };
-  const events = [...(macro?.today || []), ...(macro?.ahead || [])].filter((e) => /high/i.test(e.impact || ''));
+  const events = MACRO_WATCH_FLASH_ENABLED ? [...(macro?.today || []), ...(macro?.ahead || [])].filter((e) => /high/i.test(e.impact || '')) : [];
   const seen = new Set();
   for (const e of events) {
     const key = macroKey(e);
@@ -704,7 +707,12 @@ async function sendChannelMacroCalendar(env, shared = null, run = makeRunContext
   ensureChannel(env);
   return await dedupSend(env, 'macro', async () => {
     const s = shared ?? await getFreshState(env);
-    if (!s.macro) { await notifyAdmin(env, formatAdminReport({ title: 'Macro calendar skipped — no data', run, outcome: 'skipped; no channel post', details: ['source: ForexFactory calendar unavailable; event flash stays dormant without actuals'] })); return; }
+    if (!s.macro) {
+      const e = await kvGetJSON(env, 'macro:lastError');
+      const exact = e ? `${e.kind || 'unknown'}${e.status ? ` HTTP ${e.status}` : ''}${e.message ? `: ${e.message}` : ''} at ${new Date(e.ts).toISOString()}; cache ${e.cacheFetchedAt ? `last good ${new Date(e.cacheFetchedAt).toISOString()} (too old)` : 'none'}` : 'no source error recorded';
+      await notifyAdmin(env, formatAdminReport({ title: 'Macro calendar skipped — no data', run, outcome: 'skipped; no channel post', details: [`source: ShowMyTrades calendar unavailable; ${exact}; event flash dormant pending actual verification`] }));
+      return;
+    }
     const lang = await getLang(env);
     const ds = dateStr(lang);
     return await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichMacroCalendar(s, ds, lang), () => buildMacroCalendarClassic(s, ds, lang), null, lang);

@@ -253,6 +253,7 @@ function buildRichMacroCalendar(s, dateStr, lang = 'en') {
   const head = `<tr><th>${t.time}</th><th>${t.event}</th><th>${t.forecast}</th><th>${t.previous}</th>${hasActual ? `<th>${t.actual}</th>` : ''}</tr>`;
   let h = `<h2>🗓️ ${t.macroCal} — ${esc(dateStr)}</h2>`;
   h += `<p><i>${t.macroSub}</i></p>`;
+  if (s.macro?.stale && s.macro.fetchedAt) h += `<p><i>${t.macroCached} ${tehranDay(s.macro.fetchedAt)} ${tehranTime(s.macro.fetchedAt)}</i></p>`;
   if (major.length) h += `<table bordered striped compact>${head}${major.map(row).join('')}</table>`;
   else h += `<p>${t.macroNone}</p>`;
   if (minor.length) h += `<details><summary>${t.minor} (${minor.length})</summary><table bordered striped compact>${head}${minor.map(row).join('')}</table></details>`;

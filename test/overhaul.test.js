@@ -198,7 +198,7 @@ test('market state assembles all sources and survives dead ones', async () => {
     if (u.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
     if (u.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
     if (u.includes('stablecoins.llama.fi')) return { peggedAssets: [{ circulating: { peggedUSD: 200 }, circulatingPrevWeek: { peggedUSD: 190 } }] };
-    if (u.includes('faireconomy')) return [];
+    if (u.includes('showmytrades.com')) return [];
     return {};
   };
   globalThis.fetch = async (url) => {
@@ -561,7 +561,7 @@ test('v6.1 movers chart + rich movers + macro calendar builders', async () => {
   const movers = buildRichMovers(gl);
   assert.ok(movers.includes('<figure>') && movers.includes('Top Movers — 24h') && movers.includes('⭐'));
   const cal = buildRichMacroCalendar(v6State(), 'Monday 2 November');
-  assert.ok(cal.includes('Macro Calendar') && cal.includes('ISM Manufacturing PMI') && cal.includes('ForexFactory'));
+  assert.ok(cal.includes('Macro Calendar') && cal.includes('ISM Manufacturing PMI') && cal.includes('ShowMyTrades'));
 });
 
 test('v6.1 cron dispatch: products fire by Tehran clock on the 30-min pattern', async () => {
@@ -702,7 +702,7 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
     assert.ok(notify.text.includes('<b>AI analysis failed</b>'), notify.text);
-    assert.ok(notify.text.includes('version: v6.1.34') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
+    assert.ok(notify.text.includes('version: v6.1.35') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
     assert.ok(notify.text.includes('• Google gemini-3.6-flash initial: circuit open'), notify.text);
     assert.ok(notify.text.includes('• Google gemini-3.5-flash-lite #1 initial: invalid response (too short'), notify.text);
@@ -751,7 +751,7 @@ test('v6.1.3 flagship: validation failure notify carries the validation errors',
       if (x.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
       if (x.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
       if (x.includes('stablecoins.llama.fi')) return { peggedAssets: [{ circulating: { peggedUSD: 200 }, circulatingPrevWeek: { peggedUSD: 190 } }] };
-      if (x.includes('faireconomy')) return [];
+      if (x.includes('showmytrades.com')) return [];
       return {};
     };
     return httpRes(200, route(u));
@@ -812,7 +812,7 @@ function stateDataRoute(u, coins) {
   if (u.includes('api.coingecko.com/api/v3/derivatives')) return cgDerivRows;
   if (u.includes('api.llama.fi/v2/chains')) return [{ tvl: 100 }, { tvl: 50 }];
   if (u.includes('stablecoins.llama.fi')) return { peggedAssets: [{ circulating: { peggedUSD: 200 }, circulatingPrevWeek: { peggedUSD: 190 } }] };
-  if (u.includes('faireconomy')) return [];
+  if (u.includes('showmytrades.com')) return [];
   return {};
 }
 
@@ -877,7 +877,7 @@ test('v6.1.3 flagship end-to-end: valid draft via the real raw chain posts to th
   } finally { globalThis.fetch = realFetch; }
 });
 
-test('v6.1.3 flash end-to-end: AI flash text is used, not the programmatic fallback', async () => {
+test('v6.1.35 flash dormant: a ShowMyTrades actual posts nothing pending verification', async () => {
   const { checkMacroEvents } = await import('../src/senders.js');
   const coins = senderCoins();
   const eventTs = Date.now() - 30 * 60000;
@@ -887,15 +887,14 @@ test('v6.1.3 flash end-to-end: AI flash text is used, not the programmatic fallb
     const u = String(url);
     if (u.includes('api.telegram.org')) { tg.push(JSON.parse(options.body)); return tgOkRes; }
     if (u.includes('generativelanguage.googleapis.com')) return geminiRes('FLASH-AI-MARKER: CPI printed at 3.2 versus 3.1 expected. Bitcoin holds at $100 while the market digests the release.');
-    if (u.includes('ff_calendar_thisweek')) return httpRes(200, [{ title: 'CPI YoY', country: 'USD', impact: 'High', date: new Date(eventTs).toISOString(), forecast: '3.1', previous: '3.0', actual: '3.2' }]);
+    if (u.includes('showmytrades.com')) return httpRes(200, { events: [{ id:'usd-cpi.x', title: 'CPI YoY', currency: 'USD', impact: 'high', ts: Math.floor(eventTs/1000), forecast: '3.1', previous: '3.0', actual: '3.2' }] });
     return httpRes(200, stateDataRoute(u, coins));
   };
   try {
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', GEMINI_API_KEY: 'g', COINGECKO_API_KEY: 'test', ALERTS_KV: makeKVStub() };
     await checkMacroEvents(env);
     const channelSends = tg.filter((b) => String(b.chat_id) === '-100123');
-    assert.ok(channelSends.length >= 1, 'flash posted to the channel');
-    assert.ok(JSON.stringify(channelSends).includes('FLASH-AI-MARKER'), 'AI text used instead of the programmatic fallback');
+    assert.equal(channelSends.length, 0, 'unverified actual must not post');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -1106,7 +1105,7 @@ test('v6.1.7 dispatch: flagship fires on the cron scheduled time, not the wall c
 
 test('v6.1.8 shared state: price/brief/flagship with a prebuilt state make ZERO data-API fetches', async () => {
   const { sendChannelPrice, sendChannelMorningBrief, sendChannelFlagship } = await import('../src/senders.js');
-  const dataHosts = ['coingecko', 'coinmarketcap', 'binance', 'deribit', 'mempool.space', 'llama.fi', 'faireconomy', 'cointelegraph', 'decrypt', 'coindesk', 'alternative.me'];
+  const dataHosts = ['coingecko', 'coinmarketcap', 'binance', 'deribit', 'mempool.space', 'llama.fi', 'showmytrades.com', 'cointelegraph', 'decrypt', 'coindesk', 'alternative.me'];
   const tg = [];
   const dataCalls = [];
   const realFetch = globalThis.fetch;
@@ -1365,8 +1364,8 @@ test('v6.1.11 CPU diet: watcher reuses the shared state macro without re-fetchin
   try {
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', ALERTS_KV: makeKVStub() };
     await checkMacroEvents(env, shared);
-    assert.ok(!fetched.some((u) => u.includes('faireconomy')), 'calendar must not be re-fetched when shared state carries it');
-    assert.ok(tg.some((b) => String(b.chat_id) === '-100123'), 'watch post still sent from the shared macro');
+    assert.ok(!fetched.some((u) => u.includes('showmytrades.com')), 'calendar must not be re-fetched when shared state carries it');
+    assert.equal(tg.length, 0, 'calendar-only ship: watch/flash dormant until actual verification');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -1858,7 +1857,7 @@ test('v6.1.25 subrequests: a flagship tick with Deribit + macro dead stays far u
     fetches++;
     if (u.includes('fapi.binance.com')) { fapiCalls++; return httpRes(451, { code: 0, msg: 'Unavailable For Legal Reasons' }); }
     if (u.includes('deribit.com') || u.includes('mempool.space')) throw new Error('dead source');
-    if (u.includes('faireconomy')) throw new Error('macro dead');
+    if (u.includes('showmytrades.com')) throw new Error('macro dead');
     return httpRes(200, stateDataRoute(u, coins));
   };
   try {

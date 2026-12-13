@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.35] — 2026-12-13
+
+### Fixed — macro calendar source replaced, actual flash still dormant
+
+ForexFactory's undocumented feed was intermittent from the Worker, had no last-good cache or stored HTTP status, and carried no actual field. The calendar now uses the documented free/keyless ShowMyTrades public API (14 days, all impacts, attribution on the post), adapted to the existing Tehran-day macro shape. A KV cache serves ticks for an hour, a labelled last-good calendar may be used for at most 18 hours after a source failure, and exact HTTP/network/parse errors are stored in KV and shown in the precise admin skip report. Actuals are stripped from public state: high-impact prints are recorded only as KV evidence, and Macro Watch/Event Flash stay dormant until one real actual is verified live. Cron patterns are unchanged.
+
 ## [6.1.34] — 2026-12-12
 
 ### Fixed — completion audit: fresh evidence, durable runs, truthful delivery

@@ -5,6 +5,7 @@
 import { COINS, COINGECKO_BASE } from './config.js';
 import { getCoins, getGlobal, getFearGreed, getBinanceFutures, api } from './data.js';
 import { fetchWithTimeout } from './utils.js';
+import { kvGetJSON, kvPutJSON } from './store.js';
 
 const safe = (label, fn) => fn().catch((e) => { console.error(`[STATE] ${label}:`, e.message); return null; });
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
@@ -76,27 +77,73 @@ async function getDefi(env) {
   };
 }
 
-async function getMacro() {
-  const norm = (arr) => (Array.isArray(arr) ? arr : []).map((e) => ({
-    title: e.title, country: e.country, impact: e.impact,
-    ts: Date.parse(e.date), forecast: e.forecast || '', previous: e.previous || '', actual: e.actual || '',
-  })).filter((e) => !isNaN(e.ts));
-  // v6.1.25: one attempt, not three — the calendar is dead from the Worker
-  // on (apparently) every tick (macro null in all sampled Dec 3–4 states),
-  // and each retry burns a subrequest from the same 50-budget that killed
-  // the Dec 4 21:00 flagship. A null macro only drops the watcher + the
-  // macro section of the prompt, which is already the status quo.
-  const events = norm(await api('https://nfs.faireconomy.media/ff_calendar_thisweek.json', {}, 1));
-  if (!events.length) return null;
-  const nextWeek = norm(await safe('macro nextweek', () => api('https://nfs.faireconomy.media/ff_calendar_nextweek.json')) || []);
-  const now = Date.now();
-  const tehranToday = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
-  const ahead = [...events, ...nextWeek].filter((e) => e.ts > now && /high/i.test(e.impact || '')).sort((a, b) => a.ts - b.ts).slice(0, 10);
+// ShowMyTrades public calendar (free/keyless, automated use in our own
+// product documented; attribution is rendered on the calendar post).
+// Calendar only for now: actuals are stripped from public state and kept
+// solely as KV evidence until one high-impact print is verified live.
+const MACRO_URL = 'https://showmytrades.com/api/public/calendar/v1?impact=all&days=14';
+const MACRO_FRESH_MS = 60 * 60000;       // source refreshes every 30m; ticks are every 30m
+const MACRO_LAST_GOOD_MS = 18 * 3600000; // beyond this a calendar is not presented as current
+
+function macroShape(events, fetchedAt, stale, now) {
+  const today = new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+  const ahead = events.filter((e) => e.ts > now && /high/i.test(e.impact || '')).sort((a, b) => a.ts - b.ts).slice(0, 10);
   return {
-    today: events.filter((e) => new Date(e.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }) === tehranToday),
-    nextHighImpact: ahead[0] || null,
-    ahead,
+    today: events.filter((e) => new Date(e.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }) === today).sort((a, b) => a.ts - b.ts),
+    nextHighImpact: ahead[0] || null, ahead,
+    source: 'ShowMyTrades', fetchedAt, stale: !!stale,
   };
+}
+
+async function getMacro(env) {
+  const now = Date.now();
+  const cache = await kvGetJSON(env, 'macro:cache:v1');
+  const cached = Array.isArray(cache?.events) && cache.events.length && Number.isFinite(cache.fetchedAt) ? cache : null;
+  if (cached && now - cached.fetchedAt < MACRO_FRESH_MS) return macroShape(cached.events, cached.fetchedAt, false, now);
+
+  let data = null, error = null;
+  try {
+    const r = await fetchWithTimeout(MACRO_URL, { headers: { Accept: 'application/json', 'User-Agent': 'TradeAgentIV/4.2' } }, 15000);
+    if (!r.ok) error = { kind: 'http', status: r.status, message: (await r.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 160) };
+    else {
+      try { data = await r.json(); } catch (e) { error = { kind: 'parse', status: r.status, message: e.message }; }
+    }
+  } catch (e) { error = { kind: 'network', message: e.message }; }
+
+  const raw = Array.isArray(data?.events) ? data.events : null;
+  const events = (raw || []).map((e) => ({
+    id: String(e.id || ''), title: String(e.title || ''), country: String(e.currency || ''),
+    impact: String(e.impact || ''), ts: Number(e.ts) * 1000,
+    forecast: String(e.forecast || ''), previous: String(e.previous || ''), actual: '',
+  })).filter((e) => e.title && e.country && Number.isFinite(e.ts) && e.ts > 0);
+  if (!error && !events.length) error = { kind: 'parse', message: raw ? 'empty or invalid events array' : 'missing events array' };
+
+  if (error) {
+    await kvPutJSON(env, 'macro:lastError', { ts: now, source: 'ShowMyTrades', ...error, cacheFetchedAt: cached?.fetchedAt || null });
+    return cached && now - cached.fetchedAt <= MACRO_LAST_GOOD_MS ? macroShape(cached.events, cached.fetchedAt, true, now) : null;
+  }
+
+  // The feed starts 6h in the past: retain today's already-passed cached
+  // events (fresh rows win by id), but never retain cached future rows,
+  // which may have been moved or cancelled upstream.
+  const today = new Date(now).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+  const byId = new Map();
+  for (const e of [...(cached?.events || []).filter((e) => e.ts <= now && new Date(e.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }) === today), ...events])
+    byId.set(e.id || `${e.title}|${e.ts}`, e);
+  const merged = [...byId.values()].sort((a, b) => a.ts - b.ts);
+  await kvPutJSON(env, 'macro:cache:v1', { fetchedAt: now, generatedAt: data.generated_at || null, events: merged });
+  try { await env?.ALERTS_KV?.delete('macro:lastError'); } catch {}
+
+  const observed = raw.filter((e) => /high/i.test(e.impact || '') && String(e.actual || '') && Number(e.ts) * 1000 <= now)
+    .map((e) => ({ id: String(e.id || ''), title: String(e.title || ''), currency: String(e.currency || ''), ts: Number(e.ts) * 1000,
+      forecast: String(e.forecast || ''), previous: String(e.previous || ''), actual: String(e.actual), status: e.status || '', confidence: e.confidence || '', observedAt: now }));
+  if (observed.length) {
+    const prior = (await kvGetJSON(env, 'macro:actualEvidence')) || [];
+    const seen = new Map(prior.map((e) => [e.id || `${e.title}|${e.ts}`, e]));
+    for (const e of observed) if (!seen.has(e.id || `${e.title}|${e.ts}`)) seen.set(e.id || `${e.title}|${e.ts}`, e);
+    await kvPutJSON(env, 'macro:actualEvidence', [...seen.values()].slice(-20));
+  }
+  return macroShape(merged, now, false, now);
 }
 
 const NEWS_FEEDS = [
@@ -242,7 +289,7 @@ async function buildMarketState(env, prev = null) {
     safe('deribit', getDeribit),
     safe('mempool', getMempool),
     safe('defillama', () => getDefi(env)),
-    safe('macro', getMacro),
+    safe('macro', () => getMacro(env)),
     safe('news', getNews),
     safe('btc spark', () => getBtcSpark(env)),
   ]);

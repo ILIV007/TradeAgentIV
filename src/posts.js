@@ -359,7 +359,7 @@ function buildMacroCalendarClassic(s, dateStr, lang = 'en') {
   const T = L(lang);
   const FOOTER = footerClassic(lang);
   const evs = [...(s.macro?.today || [])].sort((a, b) => a.ts - b.ts).filter((e) => /high|medium/i.test(e.impact || ''));
-  let m = `🗓️ <b>${T.macroCal} — ${esc(dateStr)}</b>\n<i>${T.macroSub}</i>\n\n`;
+  let m = `🗓️ <b>${T.macroCal} — ${esc(dateStr)}</b>\n<i>${T.macroSub}</i>\n${s.macro?.stale && s.macro.fetchedAt ? `<i>${T.macroCached} ${new Date(s.macro.fetchedAt).toLocaleString('en-GB', { timeZone: 'Asia/Tehran', hour12: false })}</i>\n` : ''}\n`;
   m += evs.length ? evs.map((e) => `• ${esc(e.title)} (${esc(e.country)})${/high/i.test(e.impact || '') ? ' 🔴' : ''} — ${T.forecast} ${esc(e.forecast || '—')} · ${T.previous} ${esc(e.previous || '—')}`).join('\n') : T.macroNone;
   return m + `\n\n${FOOTER}`;
 }
