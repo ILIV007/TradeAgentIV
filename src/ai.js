@@ -622,8 +622,8 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
     // reserve for chain steps after this call. The v6.1.30 form dropped
     // the reserve on the last model of the call — for the single-model
     // Nemotron call that meant no reserve at all.
-    const capMs = Math.max(2000, Math.min(caps[mi] ?? 12000,
-      remaining - caps.slice(mi + 1).reduce((a, b) => a + b, 0) - reserveAfterMs));
+    const reserveMs = caps.slice(mi + 1).reduce((a, b) => a + b, 0) + reserveAfterMs;
+    const capMs = Math.max(2000, Math.min(caps[mi] ?? 12000, remaining - reserveMs));
     try {
       console.log(`[AI] Trying OpenRouter FREE: ${getShortModelName(model)}...`);
       const res = await fetchWithTimeout(OPENROUTER_URL, {
@@ -675,8 +675,8 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
         if (raw && validateDraft) {
           const done = await finishDraft(label, text, validateDraft, async () => {
             const remain = deadline - Date.now();
-            if (remain < 3000) return null;
-            const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources, undefined, signal, [], 0, 'completion');
+            if (remain < 3000 || remain - reserveMs < 2000) return null;
+            const r = await tryOpenRouter(env, buildCompletionPrompt(prompt, text), [model], true, promptHash, deadline, skipSources, undefined, signal, [12000], reserveMs, 'completion');
             return r?.text || null;
           }, getShortModelName(model), note);
           if (done) {
@@ -901,19 +901,20 @@ function stateDigest(s) {
   // levels like $48k/$63k that the validator then rejected (Dec 1 + Dec 4).
   const lv = s._levels;
   if (lv) lines.push(`Range 24h: $${fmt.price(lv.l24)} – $${fmt.price(lv.h24)} · Range 7d: $${fmt.price(lv.l7)} – $${fmt.price(lv.h7)}`);
-  const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
-  lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green · Best ${sorted[0]?.id} ${p1(sorted[0]?.price_change_percentage_24h)} · Weakest ${sorted[sorted.length - 1]?.id} ${p1(sorted[sorted.length - 1]?.price_change_percentage_24h)}`);
+  const sorted = s.prices.filter((c) => Number.isFinite(c.price_change_percentage_24h)).sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h);
+  lines.push(`Breadth: ${s.prices.filter((c) => c.price_change_percentage_24h > 0).length}/${s.prices.length} green${sorted.length ? ` · Best ${sorted[0].id} ${p1(sorted[0].price_change_percentage_24h)} · Weakest ${sorted[sorted.length - 1].id} ${p1(sorted[sorted.length - 1].price_change_percentage_24h)}` : ''}`);
   const globalBits = [s.global.btcDominance != null && `Dominance ${Number(s.global.btcDominance).toFixed(1)}%`, s.global.marketCap != null && `Market cap ${fmt.cap(s.global.marketCap)}`, s.global.volume24h != null && `Volume 24h ${fmt.vol(s.global.volume24h)}`].filter(Boolean);
   if (globalBits.length) lines.push(globalBits.join(' · '));
   lines.push(`Fear & Greed ${s.fearGreed.now ?? '—'}${s.fearGreed.yday != null ? ` (yesterday ${s.fearGreed.yday})` : ''}`);
   const d = s.derivatives || {};
   const f = (v) => pN(v, 3);
-  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Open Interest ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${p1(d.oiDeltaPct)})` : ''} · ${d.dvolKind === 'RV7d' ? 'Realized vol 7d' : 'DVOL'} ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
+  lines.push(`Derivatives: funding BTC ${f(d.fundingBtc)} / ETH ${f(d.fundingEth)} / SOL ${f(d.fundingSol)} · Open Interest ${d.oiUsd != null ? fmt.vol(d.oiUsd) : '—'}${d.oiDeltaPct != null ? ` (Δ ${p1(d.oiDeltaPct)}${d.oiDeltaHours != null ? ` vs ${Number(d.oiDeltaHours).toFixed(1)}h ago` : ''})` : ''} · ${d.dvolKind === 'RV7d' ? 'Realized vol 7d' : 'DVOL'} ${d.dvol != null ? Number(d.dvol).toFixed(1) : '—'}`);
   if (s.onchain) lines.push(`On-chain: fast fee ${s.onchain.feeFast ?? '—'} sat/vB · hashrate ${s.onchain.hashrateEHs != null ? Number(s.onchain.hashrateEHs).toFixed(1) : '—'} EH/s`);
   if (s.defi && (s.defi.tvl != null || s.defi.stableSupply != null)) lines.push(`Liquidity:${s.defi.tvl != null ? ` DeFi TVL ${fmt.cap(s.defi.tvl)}` : ''}` + (s.defi.stableSupply != null ? ` · stablecoin supply ${fmt.cap(s.defi.stableSupply)} (7d ${pN(s.defi.stableDelta7dPct, 2)})` : ''));
   const macroToday = (s.macro?.today || []).filter((e) => /high/i.test(e.impact || '')).slice(0, 3);
-  if (macroToday.length) lines.push('Macro today (high impact): ' + macroToday.map((e) => `${e.title} (${e.country}) forecast ${e.forecast || '—'} previous ${e.previous || '—'}${e.actual ? ` actual ${e.actual}` : ''}`).join(' | '));
-  if (s.macro?.nextHighImpact) { const e = s.macro.nextHighImpact; lines.push(`Next high-impact macro: ${e.title} (${e.country}) at ${new Date(e.ts).toISOString()} · forecast ${e.forecast || '—'} · previous ${e.previous || '—'}`); }
+  const macroWhen = (ts) => `${formatTehran(ts).slice(0, 16)} Asia/Tehran`;
+  if (macroToday.length) lines.push('Macro today (high impact): ' + macroToday.map((e) => `${e.title} (${e.country}) at ${macroWhen(e.ts)} forecast ${e.forecast || '—'} previous ${e.previous || '—'}${e.actual ? ` actual ${e.actual}` : ''}`).join(' | '));
+  if (s.macro?.nextHighImpact) { const e = s.macro.nextHighImpact; lines.push(`Next high-impact macro: ${e.title} (${e.country}) at ${macroWhen(e.ts)} · forecast ${e.forecast || '—'} · previous ${e.previous || '—'}`); }
   if (s.news?.length) lines.push('Headlines: ' + s.news.slice(0, SHOWN_HEADLINES).map((n) => `[${n.src}${n.ts ? `, ${Math.max(0, ((s.ts || Date.now()) - n.ts) / 3600000).toFixed(1)}h ago` : ''}] ${n.title}`).join(' | '));
   return lines.join('\n');
 }
@@ -932,11 +933,18 @@ function buildFlagshipPrompt(s, lang = 'en') {
   // No sparkline = no range bounds in the DATA. Say so deterministically
   // instead of asking for ABOVE/BELOW triggers the validator must reject.
   const lv = s._levels;
-  const levelRule = lv ? '' : '\n- Range levels are UNAVAILABLE: every scenario is exactly Level: NONE and Side: NONE. Never substitute the current price and never cite a support, resistance or range figure anywhere.';
-  const baseLevel = lv ? 'a BTC price level from the DATA — one of the 24h/7d range bounds, never the current price — or NONE' : 'NONE';
-  const baseSide = lv ? 'ABOVE, BELOW or NONE' : 'NONE';
-  const bullLevel = lv ? '...' : 'NONE', bearLevel = bullLevel;
-  const bullSide = lv ? 'ABOVE' : 'NONE', bearSide = lv ? 'BELOW' : 'NONE';
+  const cur = (s.prices || []).find((c) => c.id === 'bitcoin')?.current_price;
+  const bounds = lv ? [...new Set([lv.l7, lv.l24, lv.h24, lv.h7].filter(Number.isFinite))] : [];
+  const above = bounds.filter((v) => v > cur), below = bounds.filter((v) => v < cur);
+  const list = (xs) => xs.map((v) => `$${fmt.price(v)}`).join(' or ');
+  const levelRule = lv
+    ? `\n- Scenario Levels are one of the 24h/7d range bounds, never the current price, and triggers must not already be true at the current BTC price $${fmt.price(cur)}. ABOVE levels available: ${above.length ? list(above) : 'NONE'}. BELOW levels available: ${below.length ? list(below) : 'NONE'}. When a side has no available bound, that scenario is exactly Level: NONE and Side: NONE.`
+    : '\n- Range levels are UNAVAILABLE: every scenario is exactly Level: NONE and Side: NONE. Never substitute the current price and never cite a support, resistance or range figure anywhere.';
+  const baseLevel = lv && (above.length || below.length) ? 'one available ABOVE/BELOW bound above, with the side matching its position versus current price, or NONE' : 'NONE';
+  const baseSide = lv && (above.length || below.length) ? 'ABOVE, BELOW or NONE' : 'NONE';
+  const bullLevel = above.length ? list(above) : 'NONE';
+  const bearLevel = below.length ? list(below) : 'NONE';
+  const bullSide = above.length ? 'ABOVE' : 'NONE', bearSide = below.length ? 'BELOW' : 'NONE';
   if (lang === 'fa') {
     return `You are TradeAgent IV, a senior crypto market analyst writing the flagship analysis for a Persian-language Telegram channel. This is the channel's ONLY analysis post — everything else is data. Make it count: sharp, clear, and honest.
 
@@ -1067,7 +1075,7 @@ function numericCorpus(s, extra = []) {
   for (const v of s._extraNumbers || []) push(v);
   for (const e of [...(s.macro?.today || []), s.macro?.nextHighImpact, ...(extra || [])]) {
     if (!e) continue;
-    for (const k of ['forecast', 'previous', 'actual']) { const n = parseFloat(String(e[k] ?? '').replace(/[^0-9.\-]/g, '')); if (Number.isFinite(n)) vals.push(n); }
+    for (const k of ['forecast', 'previous', 'actual']) vals.push(...extractNumbers(String(e[k] ?? ''))); // same K/M/B/T logic as the draft
   }
   const lv = s._levels; if (lv) { push(lv.h24); push(lv.l24); push(lv.h7); push(lv.l7); }
   vals.push(new Date().getFullYear());
@@ -1077,12 +1085,12 @@ function numericCorpus(s, extra = []) {
 
 const normDigits = (t) => String(t ?? '').replace(/[۰-۹]/g, (c) => '۰۱۲۳۴۵۶۷۸۹'.indexOf(c)).replace(/[٠-٩]/g, (c) => '٠١٢٣٤٥٦٧٨٩'.indexOf(c)).replace(/٬/g, ',').replace(/٫/g, '.');
 function extractNumbers(text) {
-  const cleaned = normDigits(text).replace(/\d{1,2}:\d{2}/g, ' ').replace(/===?[A-Z:]+===/g, ' ')
+  const cleaned = normDigits(text).replace(/\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?Z?)?/g, ' ').replace(/\d{1,2}:\d{2}/g, ' ').replace(/===?[A-Z:]+===/g, ' ')
     .replace(/\b\d+(?:\s+|-)?(?:h|hr|hrs|hours?|d|days?|w|weeks?|mins?|minutes?)\b/gi, ' ').replace(/\d+\s*(?:ساعته|ساعت|روزه|روز|هفته|دقیقه|س(?=[\s/،).])|ر(?=[\s/،).]))/g, ' ');
   const out = [];
-  for (const m of cleaned.matchAll(/\$?\s?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?([kKmMbB](?![A-Za-z]))?/g)) {
+  for (const m of cleaned.matchAll(/\$?\s?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?([kKmMbBtT](?![A-Za-z])|thousand|million|billion|trillion)?/gi)) {
     let n = parseFloat(m[1].replace(/,/g, ''));
-    if (m[2]) n *= { k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()];
+    if (m[2]) n *= { k: 1e3, thousand: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9, t: 1e12, trillion: 1e12 }[m[2].toLowerCase()];
     out.push(n);
   }
   return out;
@@ -1181,17 +1189,15 @@ function deterministicInvalidation(p, s, lang) {
   const bull = p.scenarios.find((x) => x.kind === 'BULL');
   const bear = p.scenarios.find((x) => x.kind === 'BEAR');
   const lv = s._levels || {};
+  const cur = (s.prices || []).find((c) => c.id === 'bitcoin')?.current_price;
   const money = (v) => `$${fmt.price(v)}`;
-  if (base.lean === 'UP') {
-    const v = bear?.level ?? lv.l24 ?? lv.l7;
-    if (v != null) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین زیر ${money(v)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close below ${money(v)} invalidates the base case.`;
-  } else if (base.lean === 'DOWN') {
-    const v = bull?.level ?? lv.h24 ?? lv.h7;
-    if (v != null) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین بالای ${money(v)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close above ${money(v)} invalidates the base case.`;
-  } else {
-    const lo = lv.l24 ?? bear?.level, hi = lv.h24 ?? bull?.level;
-    if (lo != null && hi != null && lo !== hi) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین بیرون از محدوده ${money(lo)} تا ${money(hi)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close outside ${money(lo)}–${money(hi)} invalidates the base case.`;
-  }
+  // Never print an invalidation that is already true because fresh price
+  // moved outside the sparkline bounds.
+  const below = [bear?.level, lv.l24, lv.l7, lv.h24, lv.h7].find((v) => v != null && (cur == null || v < cur));
+  const above = [bull?.level, lv.h24, lv.h7, lv.l24, lv.l7].find((v) => v != null && (cur == null || v > cur));
+  if (base.lean === 'UP' && below != null) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین زیر ${money(below)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close below ${money(below)} invalidates the base case.`;
+  if (base.lean === 'DOWN' && above != null) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین بالای ${money(above)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close above ${money(above)} invalidates the base case.`;
+  if (base.lean === 'FLAT' && below != null && above != null && below !== above) return lang === 'fa' ? `بسته‌شدن روزانه بیت‌کوین بیرون از محدوده ${money(below)} تا ${money(above)} سناریوی پایه را باطل می‌کند.` : `A daily BTC close outside ${money(below)}–${money(above)} invalidates the base case.`;
   return lang === 'fa' ? 'یک حرکت قاطع خلاف سناریوی پایه، این خوانش را باطل می‌کند.' : 'A decisive move against the base case invalidates this read.';
 }
 
@@ -1253,11 +1259,14 @@ function validateFlagship(text, s, lang = 'en') {
   for (const sec of required) if (!p._sections.includes(sec) && sec !== 'SCENARIOS') errors.push(`missing section ${sec}`);
   if (!p._sections.some((k) => k.startsWith('SCENARIO:'))) errors.push('missing scenarios');
   if (p.verdict.length < 10) errors.push('verdict too short');
+  if (p.overview.trim().length < 40) errors.push('overview too short');
+  if (p.watch.trim().length < 15) errors.push('watch too short');
   if (p.drivers.length !== 3) errors.push('needs exactly 3 ranked drivers');
   for (const sc of p.scenarios) {
     if (!['UP', 'DOWN', 'FLAT'].includes(sc.lean)) errors.push(`${sc.kind}: bad lean`);
     if (!sc.text || sc.text.length < 20) errors.push(`${sc.kind}: text too short`);
-    if (sc.level != null && !['ABOVE', 'BELOW'].includes(sc.side) && sc.lean !== 'FLAT') errors.push(`${sc.kind}: level without side`);
+    if (sc.level == null) sc.side = 'NONE';
+    else if (!['ABOVE', 'BELOW'].includes(sc.side) && sc.lean !== 'FLAT') errors.push(`${sc.kind}: level without side`);
   }
   p.invalidation = deterministicInvalidation(p, s, lang);
   // Dec 3 + Dec 4 drafts set BULL and BEAR to the SAME level (the current
@@ -1265,6 +1274,8 @@ function validateFlagship(text, s, lang = 'en') {
   const bull = p.scenarios.find((sc) => sc.kind === 'BULL');
   const bear = p.scenarios.find((sc) => sc.kind === 'BEAR');
   if (bull?.level != null && bear?.level != null && bull.level === bear.level) errors.push('bull and bear levels must differ');
+  if (bull && bull.lean !== 'UP') errors.push('BULL: lean must be UP');
+  if (bear && bear.lean !== 'DOWN') errors.push('BEAR: lean must be DOWN');
   if (bull?.level != null && bull.side !== 'ABOVE') errors.push('BULL: side must be ABOVE');
   if (bear?.level != null && bear.side !== 'BELOW') errors.push('BEAR: side must be BELOW');
   // v6.1.28 (Dec 5 21:00): the flagship covered 0 of 4 shown headlines —
@@ -1305,6 +1316,8 @@ function validateFlagship(text, s, lang = 'en') {
   const isBound = (l) => lv && [lv.h24, lv.l24, lv.h7, lv.l7].some((b) => b != null && Math.abs(l - b) / b <= 0.005);
   for (const sc of p.scenarios) {
     if (sc.level != null && !isBound(sc.level)) errors.push(`${sc.kind}: level must be a range bound, not the current price`);
+    if (sc.level != null && cur != null && ((sc.side === 'ABOVE' && sc.level <= cur) || (sc.side === 'BELOW' && sc.level >= cur)))
+      errors.push(`${sc.kind}: trigger is already true at current BTC $${fmt.price(cur)}`);
   }
   errors.push(...presentPriceErrors(p, cur));
   if (lang !== 'fa') {

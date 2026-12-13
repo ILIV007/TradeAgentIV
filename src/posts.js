@@ -7,6 +7,13 @@ import { L, footerClassic, regimeName, fngName, biasText, fngSignal, timeStr, RL
 // 17. MESSAGE BUILDERS — MODERN UI
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
+const change24 = (c) => {
+  const ch = c.price_change_percentage_24h;
+  return (Number.isFinite(ch) ? `${ch >= 0 ? '🟢' : '🔴'}${ch >= 0 ? '+' : ''}${ch.toFixed(2)}%` : '—').padStart(10, ' ');
+};
+const byChange = (coins) => coins.filter((c) => Number.isFinite(c.price_change_percentage_24h))
+  .sort((a, b) => b.price_change_percentage_24h - a.price_change_percentage_24h);
+
 async function buildPrice(coins, source = '', ctx = null, lang = 'en') {
   const T = L(lang);
   const FOOTER = footerClassic(lang);
@@ -28,11 +35,10 @@ async function buildPrice(coins, source = '', ctx = null, lang = 'en') {
     m += `<b>🏆 ${T.tier1}</b>\n<pre>`;
     for (const c of tier1) {
       const i = COINS[c.id];
-      const ch = c.price_change_percentage_24h || 0;
       const ch7d = c.price_change_percentage_7d_in_currency;
       const sym = i.symbol.padEnd(6, ' ');
       const pr = ('$' + fmt.price(c.current_price)).padStart(12, ' ');
-      const ch24 = ((ch >= 0 ? '🟢' : '🔴') + (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%').padStart(10, ' ');
+      const ch24 = change24(c);
       const ch7 = ch7d == null ? '—' : (ch7d >= 0 ? '+' : '') + ch7d.toFixed(1) + '%';
       m += `${sym} ${pr}  ${ch24}  7d:${ch7}\n`;
     }
@@ -43,10 +49,9 @@ async function buildPrice(coins, source = '', ctx = null, lang = 'en') {
     m += `<b>🔷 ${T.tier2}</b>\n<pre>`;
     for (const c of tier2) {
       const i = COINS[c.id];
-      const ch = c.price_change_percentage_24h || 0;
       const sym = i.symbol.padEnd(6, ' ');
       const pr = ('$' + fmt.price(c.current_price)).padStart(12, ' ');
-      const ch24 = ((ch >= 0 ? '🟢' : '🔴') + (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%').padStart(10, ' ');
+      const ch24 = change24(c);
       const ch7d = c.price_change_percentage_7d_in_currency;
       const ch7 = ch7d != null ? `  7d:${(ch7d >= 0 ? '+' : '') + ch7d.toFixed(1)}%` : '  7d:—';
       m += `${sym} ${pr}  ${ch24}${ch7}\n`;
@@ -58,10 +63,9 @@ async function buildPrice(coins, source = '', ctx = null, lang = 'en') {
     m += `<b>🐸 ${T.tier3}</b>\n<pre>`;
     for (const c of tier3) {
       const i = COINS[c.id];
-      const ch = c.price_change_percentage_24h || 0;
       const sym = i.symbol.padEnd(6, ' ');
       const pr = ('$' + fmt.price(c.current_price)).padStart(12, ' ');
-      const ch24 = ((ch >= 0 ? '🟢' : '🔴') + (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%').padStart(10, ' ');
+      const ch24 = change24(c);
       const ch7d = c.price_change_percentage_7d_in_currency;
       const ch7 = ch7d != null ? `  7d:${(ch7d >= 0 ? '+' : '') + ch7d.toFixed(1)}%` : '  7d:—';
       m += `${sym} ${pr}  ${ch24}${ch7}\n`;
@@ -70,8 +74,9 @@ async function buildPrice(coins, source = '', ctx = null, lang = 'en') {
   }
   
   const perf = coins.filter(c => COINS[c.id]);
-  if (perf.length > 1) {
-    const sorted = [...perf].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
+  const sortedPerf = byChange(perf);
+  if (sortedPerf.length > 1) {
+    const sorted = sortedPerf;
     const best = sorted[0], worst = sorted[sorted.length - 1];
     m += `${lang === 'fa' ? RLM : ''}⭐ <b>${T.best}:</b> ${COINS[best.id].symbol} ${fmt.pct(best.price_change_percentage_24h)} · ⚠️ <b>${T.weakest}:</b> ${COINS[worst.id].symbol} ${fmt.pct(worst.price_change_percentage_24h)}\n\n`;
   }
@@ -83,14 +88,14 @@ async function buildPrice(coins, source = '', ctx = null, lang = 'en') {
 async function buildVolume(coins, source = '', lang = 'en') {
   const T = L(lang);
   const FOOTER = footerClassic(lang);
-  const sorted = [...coins].sort((a, b) => (b.total_volume || 0) - (a.total_volume || 0));
+  const sorted = coins.filter((c) => Number.isFinite(c.total_volume)).sort((a, b) => b.total_volume - a.total_volume);
   
   let m = `📈 <b>${T.volume}</b>${source ? ` <i>· ${esc(source)}</i>` : ''}\n`;
   m += `<i>${timeStr(lang)} ${T.tehran}</i>\n\n<pre>`;
   
   for (const c of sorted.slice(0, 10)) {
     const i = COINS[c.id]; if (!i) continue;
-    const vol = c.total_volume || 0;
+    const vol = c.total_volume;
     const mc = c.market_cap ?? null;
     const ratioNum = mc > 0 ? (vol / mc) * 100 : 0;
     const ratio = mc > 0 ? `${ratioNum.toFixed(1)}%` : '—';
@@ -106,8 +111,9 @@ async function buildVolume(coins, source = '', lang = 'en') {
 async function buildDaily(coins, globalData, trending, fear, source = '', lang = 'en') {
   const T = L(lang);
   const FOOTER = footerClassic(lang);
-  const sorted = [...coins].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
-  const best = sorted[0], worst = sorted[sorted.length - 1];
+  const ranked = byChange(coins);
+  const sorted = [...ranked, ...coins.filter((c) => !Number.isFinite(c.price_change_percentage_24h))];
+  const best = ranked[0], worst = ranked[ranked.length - 1];
   
   let m = `📉 <b>${T.daily}</b>${source ? ` <i>· ${esc(source)}</i>` : ''}\n`;
   m += `<i>${fmt.date()}</i>\n\n`;
@@ -128,11 +134,10 @@ async function buildDaily(coins, globalData, trending, fear, source = '', lang =
   m += `<b>📋 ${T.perfBoard}</b>\n<pre>`;
   for (const c of sorted) {
     const i = COINS[c.id]; if (!i) continue;
-    const ch = c.price_change_percentage_24h || 0;
     const ch7d = c.price_change_percentage_7d_in_currency;
     const sym = i.symbol.padEnd(6, ' ');
     const pr = ('$' + fmt.price(c.current_price)).padStart(12, ' ');
-    const ch24 = ((ch >= 0 ? '🟢' : '🔴') + (ch >= 0 ? '+' : '') + ch.toFixed(2) + '%').padStart(10, ' ');
+    const ch24 = change24(c);
     const ch7 = ch7d == null ? '—' : (ch7d >= 0 ? '+' : '') + ch7d.toFixed(1) + '%';
     let line = `${sym} ${pr}  ${ch24}  7d:${ch7}`;
     if (c.market_cap) line += `  ${fmt.cap(c.market_cap)}`;
@@ -237,7 +242,9 @@ async function buildAIAnalysis(aiResult, todayData, emotion, lang = 'en') {
   m += `${emo.color} ${T.intensity}: ${emo.intensity}/100  ·  ${t.mode || 'Normal'} ${T.mode}\n\n`;
   
   m += `🧠 <b>${T.aiIntel}</b>\n`;
-  m += `<i>${t.date} · ${getShortModelName(aiResult.source)} · ${t.mode || 'Normal'}</i>\n\n`;
+  m += `<i>${t.date} · ${getShortModelName(aiResult.source)} · ${t.mode || 'Normal'}</i>\n`;
+  if (t.notice) m += `<i>${esc(t.notice)}</i>\n`;
+  m += `\n`;
   
   if (englishText) {
     m += `<blockquote>\n${englishText}\n</blockquote>\n\n`;
@@ -306,15 +313,14 @@ async function buildMovers(gl, lang = 'en') {
   }
   
   let m = `🚀 <b>${T.moversTitle}</b>\n`;
-  m += `<i>${timeStr(lang)} ${T.tehran}</i>\n\n`;
+  m += `<i>${timeStr(lang)} ${T.tehran}${gl.source ? ` · ${esc(gl.source)}` : ''}</i>\n\n`;
   
   if (gl.gainers?.length) {
     m += `<b>🔥 ${T.topGainers}</b>\n<pre>`;
     for (const g of gl.gainers.slice(0, 5)) {
       const sym = (g.symbol || '?').toString().toUpperCase().padEnd(6);
-      const chVal = g.price_change_percentage_24h || 0;
-      const ch = ((chVal >= 0 ? '+' : '') + chVal.toFixed(2) + '%').padStart(10);
-      const price = g.current_price || 0;
+      const ch = fmt.pct(g.price_change_percentage_24h).padStart(10);
+      const price = g.current_price;
       m += `   🟢 ${SYMBOL_TO_ID[g.symbol] ? '⭐' : '  '}${sym} ${ch}  $${fmt.price(price)}\n`;
     }
     m += `</pre>\n\n`;
@@ -324,9 +330,8 @@ async function buildMovers(gl, lang = 'en') {
     m += `<b>❄️ ${T.topLosers}</b>\n<pre>`;
     for (const l of gl.losers.slice(0, 5)) {
       const sym = (l.symbol || '?').toString().toUpperCase().padEnd(6);
-      const chVal = l.price_change_percentage_24h || 0;
-      const ch = ((chVal >= 0 ? '+' : '') + chVal.toFixed(2) + '%').padStart(10);
-      const price = l.current_price || 0;
+      const ch = fmt.pct(l.price_change_percentage_24h).padStart(10);
+      const price = l.current_price;
       m += `   🔴 ${SYMBOL_TO_ID[l.symbol] ? '⭐' : '  '}${sym} ${ch}  $${fmt.price(price)}\n`;
     }
     m += `</pre>\n\n`;
@@ -358,9 +363,16 @@ function buildFlagshipClassic(s, p, lang = 'en') {
 function buildMacroCalendarClassic(s, dateStr, lang = 'en') {
   const T = L(lang);
   const FOOTER = footerClassic(lang);
-  const evs = [...(s.macro?.today || [])].sort((a, b) => a.ts - b.ts).filter((e) => /high|medium/i.test(e.impact || ''));
-  let m = `🗓️ <b>${T.macroCal} — ${esc(dateStr)}</b>\n<i>${T.macroSub}</i>\n\n`;
-  m += evs.length ? evs.map((e) => `• ${esc(e.title)} (${esc(e.country)})${/high/i.test(e.impact || '') ? ' 🔴' : ''} — ${T.forecast} ${esc(e.forecast || '—')} · ${T.previous} ${esc(e.previous || '—')}`).join('\n') : T.macroNone;
+  const evs = [...(s.macro?.today || [])].sort((a, b) => a.ts - b.ts);
+  const major = evs.filter((e) => /high|medium/i.test(e.impact || ''));
+  const minor = evs.filter((e) => !/high|medium/i.test(e.impact || ''));
+  const time = (ts) => new Date(ts).toLocaleTimeString('en-GB', { timeZone: 'Asia/Tehran', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const day = (ts) => new Date(ts).toLocaleDateString('en-GB', { timeZone: 'Asia/Tehran', weekday: 'short', day: 'numeric', month: 'short' });
+  const line = (e) => `• ${time(e.ts)} — ${esc(e.title)} (${esc(e.country)})${/high/i.test(e.impact || '') ? ' 🔴' : ''} — ${T.forecast} ${esc(e.forecast || '—')} · ${T.previous} ${esc(e.previous || '—')}`;
+  let m = `🗓️ <b>${T.macroCal} — ${esc(dateStr)}</b>\n<i>${T.macroSub}</i>\n${s.macro?.stale && s.macro.fetchedAt ? `<i>${T.macroCached} ${new Date(s.macro.fetchedAt).toLocaleString('en-GB', { timeZone: 'Asia/Tehran', hour12: false })}</i>\n` : ''}\n`;
+  m += major.length ? major.map(line).join('\n') : T.macroNone;
+  if (minor.length) m += `\n\n<b>${T.minor} (${minor.length})</b>\n` + minor.map(line).join('\n');
+  if (s.macro?.nextHighImpact) { const n = s.macro.nextHighImpact; m += `\n\n<i>${T.nextHigh}: ${esc(n.title)} (${esc(n.country)}) · ${day(n.ts)} ${time(n.ts)}</i>`; }
   return m + `\n\n${FOOTER}`;
 }
 
@@ -374,8 +386,8 @@ function buildBriefClassic(s, dateStr, lang = 'en') {
     const row = (c) => `${RLM}<b>${esc(COINS[c.id]?.symbol || c.id)}</b> — $${fmt.price(c.current_price)} · ۲۴س ${fmt.pct(c.price_change_percentage_24h)} · ۷ر ${fmt.pct(c.price_change_percentage_7d_in_currency)}`;
     const majors = ['bitcoin', 'ethereum', 'solana'].map((id) => s.prices.find((c) => c.id === id)).filter(Boolean);
     m += `<b>${T.majorsCap}</b>\n` + majors.map(row).join('\n') + '\n\n';
-    const sorted = [...s.prices].sort((a, b) => (b.price_change_percentage_24h || 0) - (a.price_change_percentage_24h || 0));
-    const movers = [...sorted.slice(0, 3), ...sorted.slice(-3).reverse()];
+    const sorted = byChange(s.prices);
+    const movers = [...new Map([...sorted.slice(0, 3), ...sorted.slice(-3).reverse()].map((c) => [c.id, c])).values()];
     m += `<b>${T.briefMoversCap}</b>\n` + movers.map(row).join('\n') + '\n\n';
     const green = s.prices.filter((c) => c.price_change_percentage_24h > 0).length;
     m += `${RLM}${T.breadth}: ${green}/${s.prices.length} ${T.breadthTail}\n\n`;

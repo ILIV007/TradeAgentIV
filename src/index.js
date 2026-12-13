@@ -1,5 +1,5 @@
 // ═══════════════════════════════════════════════════════════════
-//  TRADEAGENT IV HYBRID v6.1.34 — completion fixes: fresh news, structured AI runs, truthful delivery
+//  TRADEAGENT IV HYBRID v6.1.35 — ShowMyTrades macro, complete audit, flash dormant
 // ═══════════════════════════════════════════════════════════════
 // Worker entry: cron + HTTP router (webhook, /admin, /debug).
 import { VERSION, CRON_PRICE, CRON_BUNDLE, CRON_MOVERS, COINS, TIER_1, TIER_2, TIER_3 } from './config.js';
@@ -45,12 +45,21 @@ async function handleCron(event, env) {
       // (measured 55 on a healthy flagship tick) and silently killed
       // flagship/brief/macro while the price post survived (2026-11-11/12).
       activeRun = scheduledRun('price snapshot', cronStartedTs);
-      const s = await getFreshState(env);
-      await sendChannelPrice(env, s).catch(async (e) => { console.error('[CRON] Price:', e.message); await notifyAdmin(env, formatAdminReport({ title: '[CRON] price snapshot failed', run: activeRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
-      // v6 products ride this pattern, dispatched by Tehran clock.
-      const watcherRun = scheduledRun('macro watcher');
-      await checkMacroEvents(env, s, watcherRun).catch(async (e) => { console.error('[CRON] Watcher:', e.message); await notifyAdmin(env, formatAdminReport({ title: 'Macro watcher failed', run: watcherRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
-      const dispatch = { macro: (run) => sendChannelMacroCalendar(env, s, run), brief: () => sendChannelMorningBrief(env, s), flagship: (run) => sendChannelFlagship(env, s, run), weekly: () => sendChannelWeekly(env, s), trending: (run) => sendChannelTrending(env, run, s), volume: () => sendChannelVolume(env, s), daily: () => sendChannelDaily(env, s) };
+      let s = null, stateError = null;
+      try { s = await getFreshState(env); }
+      catch (e) {
+        stateError = e;
+        console.error('[CRON] Market state:', e.message);
+        await notifyAdmin(env, formatAdminReport({ title: '[CRON] price snapshot failed', run: activeRun, outcome: 'partial; independent dispatched jobs continue', details: [`error: ${e.message}`] }));
+      }
+      if (s) {
+        await sendChannelPrice(env, s).catch(async (e) => { console.error('[CRON] Price:', e.message); await notifyAdmin(env, formatAdminReport({ title: '[CRON] price snapshot failed', run: activeRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
+        // v6 products ride this pattern, dispatched by Tehran clock.
+        const watcherRun = scheduledRun('macro watcher');
+        await checkMacroEvents(env, s, watcherRun).catch(async (e) => { console.error('[CRON] Watcher:', e.message); await notifyAdmin(env, formatAdminReport({ title: 'Macro watcher failed', run: watcherRun, outcome: 'partial; dispatched jobs continue', details: [`error: ${e.message}`] })); });
+      }
+      const needState = () => { if (!s) throw stateError || new Error('Market state unavailable'); return s; };
+      const dispatch = { macro: (run) => sendChannelMacroCalendar(env, s, run), brief: () => sendChannelMorningBrief(env, needState()), flagship: (run) => sendChannelFlagship(env, needState(), run), weekly: () => sendChannelWeekly(env, needState()), trending: (run) => sendChannelTrending(env, run, s || { prices: [] }), volume: (run) => sendChannelVolume(env, needState(), run), daily: () => sendChannelDaily(env, needState()) };
       console.log(`[CRON] Dispatch tick ${tehranParts(tickTs).hm} (wall ${tehranParts().hm})`);
       for (const job of cronDispatch(tehranParts(tickTs))) {
         const run = scheduledRun(job === 'flagship' ? 'flagship analysis' : job);
@@ -113,8 +122,18 @@ async function handleWebhookReq(request, env, ctx) {
   }
   try {
     const update = await request.json();
-    if (update?.update_id) {
-      await processWebhook(update, env, ctx);
+    if (update?.update_id != null) {
+      // Best-effort update-id guard, then acknowledge immediately: a
+      // minutes-long AI/Send All job must not invite a Telegram retry.
+      if (env.ALERTS_KV) {
+        const key = `webhook:update:${update.update_id}`;
+        try {
+          if (await env.ALERTS_KV.get(key)) return new Response('OK', { status: 200 });
+          await env.ALERTS_KV.put(key, String(Date.now()), { expirationTtl: 86400 });
+        } catch (e) { console.error('[WEBHOOK] update guard failed, processing anyway:', e.message); }
+      }
+      const work = processWebhook(update, env, ctx).catch((e) => console.error('[WEBHOOK] processing failed:', e.message));
+      if (ctx?.waitUntil) ctx.waitUntil(work); else await work;
       return new Response('OK', { status: 200 });
     }
     return new Response('Not a Telegram update', { status: 200 });
@@ -253,7 +272,7 @@ async function handleHttp(request, env, ctx) {
       `Coins: ${Object.keys(COINS).length} (T1:${Object.keys(TIER_1).length} T2:${Object.keys(TIER_2).length} T3:${Object.keys(TIER_3).length})\n` +
       `AI: Gemini 3.5 Flash-Lite (spaced retries + repair) → Gemini 3.6 Flash → emergency Groq/OpenRouter\n` +
       `Movers: Binance 24h ticker (no CMC required)\n` +
-      `Dedup: v3 (10min gap + 5min lock + race-proof)\n` +
+      `Dedup: 10min gap + renewed best-effort KV lock\n` +
       `F&G: Modern visual bar + signal interpretation\n` +
       `Persian: Plain <blockquote> (stable across all clients)\n` +
       `Sticker: Always right before an AI analysis (flagship + AI Daily)\n` +
