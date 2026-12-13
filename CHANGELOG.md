@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.36] — 2026-12-13
+
+### Fixed — live news near-duplicate amount shape
+
+News dedup now reads every dollar amount in a headline and normalizes K/M/B/T with thousand/million/billion/trillion, so the Dec 13 exploit pair (`$9.86M` versus a second amount of `$9.9 million`) deduplicates. The existing safeguard stays: amount matching only merges headlines that are both hack/exploit/breach/drain stories. Exact live and negative regressions added; crons unchanged.
+
 ## [6.1.35] — 2026-12-13
 
 ### Fixed — macro calendar replaced and complete current audit

@@ -217,13 +217,16 @@ async function getNews(env = null) {
   // headlines from the next flagship (Dec 13 counts swung 9 to 1).
   const cached = env ? (await kvGetJSON(env, 'news:lastGood')) || [] : [];
   const words = (t) => new Set(String(t).toLowerCase().replace(/[^a-z0-9]+/g, ' ').split(' ').filter((w) => w.length > 2));
-  const amount = (t) => { const m = String(t).match(/\$\s?(\d+(?:\.\d+)?)\s?([kmb])\b/i); return m ? Number(m[1]) * { k: 1e3, m: 1e6, b: 1e9 }[m[2].toLowerCase()] : null; };
+  // All amounts, not just the first: Dec 13 live, the matching exploit
+  // figure was the second amount and written '$9.9 million' vs '$9.86M'.
+  const amounts = (t) => [...String(t).matchAll(/\$\s?(\d[\d,]*(?:\.\d+)?)\s?(thousands?|millions?|billions?|trillions?|[kmbt])\b/gi)]
+    .map((m) => Number(m[1].replace(/,/g, '')) * { k: 1e3, thousand: 1e3, thousands: 1e3, m: 1e6, million: 1e6, millions: 1e6, b: 1e9, billion: 1e9, billions: 1e9, t: 1e12, trillion: 1e12, trillions: 1e12 }[m[2].toLowerCase()]);
   const sameStory = (a, b) => {
     const wa = words(a.title), wb = words(b.title);
     const common = [...wa].filter((w) => wb.has(w)).length;
     if (common / Math.max(1, new Set([...wa, ...wb]).size) >= 0.65) return true;
-    const x = amount(a.title), y = amount(b.title);
-    return x && y && Math.abs(x - y) / Math.max(x, y) <= 0.02 && /hack|exploit|breach|drain/i.test(a.title) && /hack|exploit|breach|drain/i.test(b.title);
+    if (!/hack|exploit|breach|drain/i.test(a.title) || !/hack|exploit|breach|drain/i.test(b.title)) return false;
+    return amounts(a.title).some((x) => amounts(b.title).some((y) => x && y && Math.abs(x - y) / Math.max(x, y) <= 0.02));
   };
   const fresh = [];
   for (const it of [...items, ...cached].filter((it) => it?.title && it.ts <= now + 10 * 60000 && now - it.ts <= 36 * 3600000).sort((a, b) => b.ts - a.ts))
