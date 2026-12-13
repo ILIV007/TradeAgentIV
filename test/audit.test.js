@@ -284,3 +284,18 @@ test('v6.1.35 audit news last-good, near-duplicate exploit and product run recor
     assert.equal(JSON.parse(await store.get(key)).outcome,'sent');
   } finally { globalThis.fetch=old; }
 });
+
+test('v6.1.36 news dedup: live second written amount, negatives kept', async () => {
+  const { getNews } = await import('../src/state.js');
+  const now=Date.now(), old=globalThis.fetch;
+  globalThis.fetch=async()=>({ok:false,status:503,text:async()=>'',json:async()=>({})});
+  const run=async(titles)=>getNews({ALERTS_KV:kv({'news:lastGood':JSON.stringify(titles.map((title,i)=>({title,src:'x',ts:now-(i+1)*60000,impact:'high'})))})});
+  try {
+    assert.equal((await run([
+      'Hylo offers 10% bounty to recover funds after $9.86M Solana exploit',
+      'DeFi protocol collected $2.68 million in fees as a hack wiped out $9.9 million in its deposits'])).length,1);
+    assert.equal((await run(['Bridge exploit drains $1.20B','Lender hack loses $900 million after $1.2 billion breach'])).length,1);
+    assert.equal((await run(['Hylo exploit drains $9.86M','Bitcoin ETF sees $9.9 million in inflows'])).length,2);
+    assert.equal((await run(['Hylo exploit drains $9.86M','Other protocol hack loses $12.5 million'])).length,2);
+  } finally { globalThis.fetch=old; }
+});
