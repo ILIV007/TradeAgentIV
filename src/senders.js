@@ -5,7 +5,7 @@ import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, ge
 import { getAIAnalysis, getLastAIFailureReasons, getLastAITimedOutSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
 import { sendMessage, sendRich, sendPoll, sendChannelStickerDetailed, tgMethod } from './telegram.js';
-import { dedupSend, DEDUP_SKIPPED, sendOutcome, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
+import { dedupSend, recordProductRun, DEDUP_SKIPPED, sendOutcome, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
 import { buildMarketState, getMacroEvents, sparkLevels } from './state.js';
 import { buildRichSnapshot, buildRichMorningBrief, buildRichFlagship, buildRichAIAnalysis, buildRichEventFlash, buildRichMacroWatch, buildRichWeekly, buildRichMovers, buildRichMacroCalendar, tehranTime } from './rich.js';
 import { L, footerClassic, regimeName, dateStr } from './i18n.js';
@@ -643,9 +643,8 @@ async function sendChannelWeekly(env, shared = null) {
 }
 
 const macroKey = (e) => e.id || `${e.title}|${e.ts}`;
-// Calendar-only ship: watch/flash stay dormant until one real high-impact
-// ShowMyTrades actual is verified live (evidence lands in KV, never posted).
-const MACRO_WATCH_FLASH_ENABLED = false;
+// Enabled 2026-12-14 after the CAD CPI actual matched Reuters live.
+const MACRO_WATCH_FLASH_ENABLED = true;
 
 async function checkMacroEvents(env, shared = null, run = makeRunContext('macro watcher')) {
   ensureChannel(env);
@@ -658,9 +657,15 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
   const macro = shared ? shared.macro : await getMacroEvents(env).catch(() => null);
   const now = Date.now();
   const markers = (await kvGetJSON(env, 'watch:markers')) || { watched: [], flashed: [], spikeDay: '' };
-  const saveMarkers = () => kvPutJSON(env, 'watch:markers', { watched: markers.watched.slice(-30), flashed: markers.flashed.slice(-30), spikeDay: markers.spikeDay });
+  const saveMarkers = () => kvPutJSON(env, 'watch:markers', { watched: markers.watched.slice(-30), flashed: markers.flashed.slice(-30), spikeDay: markers.spikeDay, flashBaselineAt: markers.flashBaselineAt || null });
   const pollOrNotify = async (label, question, options) => { try { await sendPoll(env, env.TELEGRAM_CHANNEL_ID, question, options); } catch (e) { await notifyAdmin(env, formatAdminReport({ title: 'Poll failed', run: childRun(run, label), outcome: 'partial; channel post sent, poll missing', details: [`error: ${e.message}`] })); } };
-  const events = MACRO_WATCH_FLASH_ENABLED ? [...(macro?.today || []), ...(macro?.ahead || [])].filter((e) => /high/i.test(e.impact || '')) : [];
+  // A labelled last-good calendar may be shown, never acted on.
+  const events = MACRO_WATCH_FLASH_ENABLED && macro && !macro.stale ? [...(macro.today || []), ...(macro.recent || []), ...(macro.ahead || [])].filter((e) => /high/i.test(e.impact || '')) : [];
+  if (events.length && !markers.flashBaselineAt) {
+    // First enabled tick: actuals already printed are backlog, not news.
+    for (const e of events) if (e.actual && e.ts <= now && !markers.flashed.includes(macroKey(e))) markers.flashed.push(macroKey(e));
+    markers.flashBaselineAt = now; await saveMarkers();
+  }
   const seen = new Set();
   for (const e of events) {
     const key = macroKey(e);
@@ -691,8 +696,11 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
           ? `${e.title} با عدد ${e.actual} منتشر شد؛ پیش‌بینی ${e.forecast || '—'} و مقدار قبلی ${e.previous || '—'} بود. بیت‌کوین روی $${fmt.price(btc.current_price)} (${fmt.pct(btc.price_change_percentage_24h)} روزانه) معامله می‌شود و بازار در حال هضم این خبر است.`
           : `${e.title} printed at ${e.actual} versus ${e.forecast || '—'} expected (previous ${e.previous || '—'}). Bitcoin trades at $${fmt.price(btc.current_price)} (${fmt.pct(btc.price_change_percentage_24h)} on the day) as the market digests the release.`;
       }
-      await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichEventFlash(s, e, aiText, lang), () => buildFlashClassic(s, e, aiText, lang), null, lang);
+      let sent;
+      try { sent = await sendRich(env, env.TELEGRAM_CHANNEL_ID, buildRichEventFlash(s, e, aiText, lang), () => buildFlashClassic(s, e, aiText, lang), null, lang); }
+      catch (err) { await recordProductRun(env, 'event-flash', 'failed', err?._messages || null, err); throw err; }
       markers.flashed.push(key); await saveMarkers();
+      await recordProductRun(env, 'event-flash', sendOutcome(sent), sent);
     }
   }
   const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
@@ -722,7 +730,7 @@ async function sendChannelMacroCalendar(env, shared = null, run = makeRunContext
     if (!s.macro) {
       const e = await kvGetJSON(env, 'macro:lastError');
       const exact = e ? `${e.kind || 'unknown'}${e.status ? ` HTTP ${e.status}` : ''}${e.message ? `: ${e.message}` : ''} at ${new Date(e.ts).toISOString()}; cache ${e.cacheFetchedAt ? `last good ${new Date(e.cacheFetchedAt).toISOString()} (too old)` : 'none'}` : 'no source error recorded';
-      await notifyAdmin(env, formatAdminReport({ title: 'Macro calendar skipped — no data', run, outcome: 'skipped; no channel post', details: [`source: ShowMyTrades calendar unavailable; ${exact}; event flash dormant pending actual verification`] }));
+      await notifyAdmin(env, formatAdminReport({ title: 'Macro calendar skipped — no data', run, outcome: 'skipped; no channel post', details: [`source: ShowMyTrades calendar unavailable; ${exact}; watch/flash skipped without fresh data`] }));
       return;
     }
     const lang = await getLang(env);

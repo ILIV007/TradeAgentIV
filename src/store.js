@@ -149,4 +149,4 @@ async function dedupSend(env, type, fn, { lockMs = 300000, renewMs = 60000 } = {
   await recordProductRun(env, type, sendOutcome(result), result);
   return result;
 }
-export { storeSnapshot, getSnapshot, getConfig, setConfig, getUserState, setUserState, DEDUP_SKIPPED, dedupSend, sendOutcome, putMarketState, getMarketState, kvGetJSON, kvPutJSON };
+export { storeSnapshot, getSnapshot, getConfig, setConfig, getUserState, setUserState, DEDUP_SKIPPED, dedupSend, recordProductRun, sendOutcome, putMarketState, getMarketState, kvGetJSON, kvPutJSON };
