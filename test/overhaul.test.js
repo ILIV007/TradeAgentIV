@@ -703,7 +703,7 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
     assert.ok(notify.text.includes('<b>AI analysis failed</b>'), notify.text);
-    assert.ok(notify.text.includes('version: v6.1.36') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
+    assert.ok(notify.text.includes('version: v6.1.37') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
     assert.ok(notify.text.includes('• Google gemini-3.6-flash initial: circuit open'), notify.text);
     assert.ok(notify.text.includes('• Google gemini-3.5-flash-lite #1 initial: invalid response (too short'), notify.text);
@@ -877,7 +877,7 @@ test('v6.1.3 flagship end-to-end: valid draft via the real raw chain posts to th
   } finally { globalThis.fetch = realFetch; }
 });
 
-test('v6.1.35 flash dormant: a ShowMyTrades actual posts nothing pending verification', async () => {
+test('v6.1.37 flash baseline: an actual already printed at enable posts nothing', async () => {
   const { checkMacroEvents } = await import('../src/senders.js');
   const coins = senderCoins();
   const eventTs = Date.now() - 30 * 60000;
@@ -894,7 +894,7 @@ test('v6.1.35 flash dormant: a ShowMyTrades actual posts nothing pending verific
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', GEMINI_API_KEY: 'g', COINGECKO_API_KEY: 'test', ALERTS_KV: makeKVStub() };
     await checkMacroEvents(env);
     const channelSends = tg.filter((b) => String(b.chat_id) === '-100123');
-    assert.equal(channelSends.length, 0, 'unverified actual must not post');
+    assert.equal(channelSends.length, 0, 'backlog actual must not post');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -1365,7 +1365,7 @@ test('v6.1.11 CPU diet: watcher reuses the shared state macro without re-fetchin
     const env = { TELEGRAM_BOT_TOKEN: 'tok', TELEGRAM_CHANNEL_ID: '-100123', ADMIN_ID: '999', ALERTS_KV: makeKVStub() };
     await checkMacroEvents(env, shared);
     assert.ok(!fetched.some((u) => u.includes('showmytrades.com')), 'calendar must not be re-fetched when shared state carries it');
-    assert.equal(tg.length, 0, 'calendar-only ship: watch/flash dormant until actual verification');
+    assert.equal(tg.length, 2, 'watch post + poll from shared state');
   } finally { globalThis.fetch = realFetch; }
 });
 

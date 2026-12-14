@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.37] — 2026-12-14
+
+### Added — Macro Watch/Event Flash enabled on verified actuals
+
+The CAD CPI actual (YoY 2.4%, MoM -0.6%) landed in KV evidence on 2026-12-14 and matched Reuters exactly, so past high-impact ShowMyTrades actuals now flow through the cache to the watcher instead of being stripped; a pre-actuals cache is refetched but remains the labelled last-good fallback. Enabling is baselined: actuals already printed on the first enabled tick are marked, never flashed, and a stale calendar is never acted on. Flashes stay high-impact only, within three hours of the print (including across Tehran midnight), deduplicated in `watch:markers`, and leave a 30-day product record with message ids or the exact error. Cron patterns are unchanged.
+
 ## [6.1.36] — 2026-12-13
 
 ### Fixed — live news near-duplicate amount shape

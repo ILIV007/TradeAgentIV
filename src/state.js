@@ -79,8 +79,8 @@ async function getDefi(env) {
 
 // ShowMyTrades public calendar (free/keyless, automated use in our own
 // product documented; attribution is rendered on the calendar post).
-// Calendar only for now: actuals are stripped from public state and kept
-// solely as KV evidence until one high-impact print is verified live.
+// CAD CPI actual verified live 2026-12-14 against Reuters, so past
+// high-impact actuals now reach the watcher (and still land as KV evidence).
 const MACRO_URL = 'https://showmytrades.com/api/public/calendar/v1?impact=all&days=14';
 const MACRO_FRESH_MS = 60 * 60000;       // source refreshes every 30m; ticks are every 30m
 const MACRO_LAST_GOOD_MS = 18 * 3600000; // beyond this a calendar is not presented as current
@@ -90,6 +90,8 @@ function macroShape(events, fetchedAt, stale, now) {
   const ahead = events.filter((e) => e.ts > now && /high/i.test(e.impact || '')).sort((a, b) => a.ts - b.ts).slice(0, 10);
   return {
     today: events.filter((e) => new Date(e.ts).toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' }) === today).sort((a, b) => a.ts - b.ts),
+    // A print just before Tehran midnight is no longer "today" an hour later.
+    recent: events.filter((e) => e.ts <= now && now - e.ts <= 3 * 3600000 && /high/i.test(e.impact || '')),
     nextHighImpact: ahead[0] || null, ahead,
     source: 'ShowMyTrades', fetchedAt, stale: !!stale,
   };
@@ -99,7 +101,8 @@ async function getMacro(env) {
   const now = Date.now();
   const cache = await kvGetJSON(env, 'macro:cache:v1');
   const cached = Array.isArray(cache?.events) && cache.events.length && Number.isFinite(cache.fetchedAt) ? cache : null;
-  if (cached && now - cached.fetchedAt < MACRO_FRESH_MS) return macroShape(cached.events, cached.fetchedAt, false, now);
+  // A pre-actuals cache is refetched, but stays the last-good fallback.
+  if (cached?.actuals && now - cached.fetchedAt < MACRO_FRESH_MS) return macroShape(cached.events, cached.fetchedAt, false, now);
 
   let data = null, error = null;
   try {
@@ -111,11 +114,12 @@ async function getMacro(env) {
   } catch (e) { error = { kind: 'network', message: e.message }; }
 
   const raw = Array.isArray(data?.events) ? data.events : null;
-  const events = (raw || []).map((e) => ({
+  const events = (raw || []).map((e) => { const ts = Number(e.ts) * 1000; return {
     id: String(e.id || ''), title: String(e.title || ''), country: String(e.currency || ''),
-    impact: String(e.impact || ''), ts: Number(e.ts) * 1000,
-    forecast: String(e.forecast || ''), previous: String(e.previous || ''), actual: '',
-  })).filter((e) => e.title && e.country && Number.isFinite(e.ts) && e.ts > 0);
+    impact: String(e.impact || ''), ts,
+    forecast: String(e.forecast || ''), previous: String(e.previous || ''),
+    actual: /high/i.test(e.impact || '') && ts <= now ? String(e.actual || '') : '',
+  }; }).filter((e) => e.title && e.country && Number.isFinite(e.ts) && e.ts > 0);
   if (!error && !events.length) error = { kind: 'parse', message: raw ? 'empty or invalid events array' : 'missing events array' };
 
   if (error) {
@@ -135,7 +139,7 @@ async function getMacro(env) {
   for (const e of [...retained, ...events])
     byId.set(e.id || `${e.title}|${e.ts}`, e);
   const merged = [...byId.values()].sort((a, b) => a.ts - b.ts);
-  await kvPutJSON(env, 'macro:cache:v1', { fetchedAt: now, generatedAt: data.generated_at || null, events: merged });
+  await kvPutJSON(env, 'macro:cache:v1', { fetchedAt: now, actuals: true, generatedAt: data.generated_at || null, events: merged });
   try { await env?.ALERTS_KV?.delete('macro:lastError'); } catch {}
 
   const observed = raw.filter((e) => /high/i.test(e.impact || '') && String(e.actual || '') && Number(e.ts) * 1000 <= now)
