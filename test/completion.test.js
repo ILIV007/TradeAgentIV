@@ -151,7 +151,7 @@ test('v6.1.34 flagship history records validated and send_failed', async () => {
     await assert.rejects(()=>sendChannelFlagship(env,state()));
     const runs=JSON.parse(await store.get('flagship:runs'));
     assert.deepEqual(runs.map(r=>r.outcome),['validated','send_failed']);
-    assert.equal(runs[1].version,'6.1.39'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
+    assert.equal(runs[1].version,'6.1.40'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
   } finally { globalThis.fetch=old; }
 });
 

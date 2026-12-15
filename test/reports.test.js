@@ -9,7 +9,7 @@ const slot = Date.parse('2026-12-12T08:00:00.000Z');
 test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
   const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
   const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
-  assert.match(text, /version: v6\.1\.39/);
+  assert.match(text, /version: v6\.1\.40/);
   assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
   assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
   assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
@@ -79,4 +79,23 @@ test('Persian units ground exact live volume and reports fold details', () => {
   assert.ok(text.indexOf('validation errors') < text.indexOf('<blockquote expandable>'));
   assert.equal(text.match(/validation errors/g).length, 1);
   assert.match(text, /<blockquote expandable>[\s\S]*scheduled slot:[\s\S]*<\/blockquote>$/);
+});
+
+test('v6.1.40 chain: timeout gets no same-model retry, Google 429 stops Google', async () => {
+  const realFetch = globalThis.fetch;
+  const draft = 'word '.repeat(80);
+  const run = async (google) => { const calls = [];
+    globalThis.fetch = async (url, o = {}) => { const u = String(url);
+      if (u.includes('generativelanguage')) { calls.push(u.includes('3.6') ? '3.6' : 'lite'); return google(u); }
+      calls.push(JSON.parse(o.body).model); return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: draft }, finish_reason: 'stop' }] }), text: async () => '' }; };
+    const r = await getAIAnalysis({ GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' }, 'p', { raw: true, deadline: Date.now() + 90000, geminiWaitsMs: [1, 1] });
+    return { r, calls }; };
+  try {
+    let x = await run(() => { throw new Error('Aborted (time cap)'); });
+    assert.deepEqual(x.calls.slice(0, 2), ['lite', '3.6'], 'no retry after a spent cap');
+    x = await run(() => ({ ok: false, status: 429, text: async () => 'quota' }));
+    assert.ok(!x.calls.includes('3.6') && x.calls.filter(c => c === 'lite').length === 1, '429 stops Google');
+    x = await run(() => ({ ok: false, status: 503, text: async () => 'high demand' }));
+    assert.deepEqual(x.calls.slice(0, 3), ['lite', 'lite', '3.6'], 'one quick 5xx retry only');
+  } finally { globalThis.fetch = realFetch; }
 });

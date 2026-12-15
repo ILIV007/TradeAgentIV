@@ -703,13 +703,13 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
     assert.ok(notify.text.includes('<b>AI analysis failed</b>'), notify.text);
-    assert.ok(notify.text.includes('version: v6.1.39') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
+    assert.ok(notify.text.includes('version: v6.1.40') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
     assert.ok(notify.text.includes('• Google gemini-3.6-flash initial: circuit open'), notify.text);
     assert.ok(notify.text.includes('• Google gemini-3.5-flash-lite #1 initial: invalid response (too short'), notify.text);
     assert.ok(notify.text.includes('openrouter') && notify.text.includes('HTTP 500'), notify.text);
     assert.ok(!tg.some((b) => String(b.chat_id) === '-100123'), 'channel stays silent');
-    assert.ok(getLastAIFailureReasons().length >= 5, 'one reason per failed attempt: lite, nemotron, 3.6, gemma, free');
+    const diag = JSON.parse(await kv.get('ai:lastDiagnostics')); assert.equal(diag.outcome, 'no post'); assert.ok(diag.calls.length >= 5 && !('draft' in (diag.validation || {})), 'diagnostics persisted to KV'); assert.ok(getLastAIFailureReasons().length >= 5, 'one reason per failed attempt: lite, nemotron, 3.6, gemma, free');
   } finally { globalThis.fetch = realFetch; }
 });
 
@@ -2362,7 +2362,7 @@ test('v6.1.32 Gemini-first: 503 retries Google, invalid drafts get exact repair,
       if (u.includes('gemini-3.6')) { order.push('3.6'); return httpRes(503, { error: { message: 'high demand' } }); }
       order.push('or'); return httpRes(200, { choices: [{ message: { content: flagshipDraft }, finish_reason: 'stop' }] });
     });
-    assert.deepEqual(order, ['lite', 'lite', 'lite', '3.6', 'or']); assert.equal(x.aiRuns, 0);
+    assert.deepEqual(order, ['lite', 'lite', '3.6', 'or']); assert.equal(x.aiRuns, 0);
   } finally { globalThis.fetch = realFetch; }
 });
 
