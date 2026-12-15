@@ -44,7 +44,7 @@ const TIER_3 = {
   'render-token':{ symbol: 'RENDER', emoji: '🎨', name: 'Render',   tier: 3 },
 };
 
-const VERSION = '6.1.38';
+const VERSION = '6.1.39';
 const COINS = { ...TIER_1, ...TIER_2, ...TIER_3 };
 const COIN_IDS = Object.keys(COINS).join(',');
 
