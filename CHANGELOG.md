@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.41] — 2026-12-15
+
+### Fixed — flagship retry eligibility and diagnostics
+
+Only a validator-rejected draft bans its producer on the flagship retry; timed-out and truncated fallbacks stay eligible in the remaining budget, a 429 is remembered for the slot and not retried, and flagship diagnostics persist to KV on success and failure. Cron patterns are unchanged.
+
 ## [6.1.39] — 2026-12-15
 
 ### Fixed — Persian numeric units, AI time allocation and tidy admin reports

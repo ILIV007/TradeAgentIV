@@ -64,6 +64,8 @@ let lastAIFailedSources = new Set();
 // Subset that timed out / was aborted at the wall — the deterministic
 // failures a retry must not re-run (an invalid draft may differ on retry).
 let lastAITimedOutSources = new Set();
+let lastAIRateLimitedSources = new Set();
+function getLastAIRateLimitedSources() { return [...lastAIRateLimitedSources]; }
 function getLastAIFailedSources() { return [...lastAIFailedSources]; }
 function getLastAITimedOutSources() { return [...lastAITimedOutSources]; }
 // v6.1.26: the last draft the chain validated and rejected in-flight, with
@@ -124,9 +126,11 @@ function noteAIFailure(line, callStartedTs = null) {
   else if (head.includes('groq')) src = 'Groq';
   else if (head.includes('nemotron')) src = 'Nemotron';
   else if (head.includes('gemma')) src = 'Gemma';
+  else if (head.includes('openrouter')) src = 'OpenRouter';
   if (src) {
     lastAIFailedSources.add(src);
     if (/timeout|aborted/i.test(line)) lastAITimedOutSources.add(src);
+    if (/HTTP 429/.test(line)) lastAIRateLimitedSources.add(src);
   }
 }
 function getLastAIFailureReasons() { return [...lastAIFailureReasons]; }
@@ -396,6 +400,7 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   lastAIFailureReasons = [];
   lastAIFailedSources = new Set();
   lastAITimedOutSources = new Set();
+  lastAIRateLimitedSources = new Set();
   lastAIValidation = null;
   lastAIRun = { startedTs: Date.now(), deadline: null, fallbackRan: false, calls: [] };
   lastWinningCall = null;
@@ -408,6 +413,8 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // the retry must rotate to a different provider, not re-run the identical
   // chain (same order, same first-live-provider, temp 0.3 ≈ same output).
   const skip = new Set(opts?.skipSources || []);
+  const skipReasons = opts?.skipReasons || {};
+  for (const x of Object.keys(skipReasons)) skip.add(x);
   // v6.1.19: skip entries arrive in mixed forms — raw model IDs from older
   // callers, short family names from result.source — so index both forms.
   for (const s of [...skip]) skip.add(getShortModelName(s));
@@ -516,9 +523,9 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   else if (remain() <= 3000) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'deadline');
   const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
   if (groq) return await accept(groq, 'Groq');
-  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [18000], 18000);
+  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [18000], 18000, 'initial', skipReasons);
   if (orNemotron) return doneChain(orNemotron);
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [12000, 20000], 0);
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [12000, 20000], 0, 'initial', skipReasons);
   if (orFree) return doneChain(orFree);
   console.log('[AI] All AI sources failed');
   lastWinningCall = null; // nothing was accepted, so diagnostics name no winner
@@ -597,7 +604,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
   }
 }
 
-async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveAfterMs = 0, mode = 'initial') {
+async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, skipSources = new Set(), validateDraft, signal = null, caps = [], reserveAfterMs = 0, mode = 'initial', skipReasons = {}) {
   console.log('[AI] Trying OpenRouter FREE models...');
   if (!env.OPENROUTER_API_KEY) {
     console.log('[AI] No OpenRouter key, giving up');
@@ -615,9 +622,10 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
     const remaining = deadline - Date.now();
     if (remaining < 1500) { console.log('[AI] Global AI deadline reached, stopping chain'); finishAICall(call, 'skipped', 'deadline'); for (const m of models.slice(mi + 1)) finishAICall(beginAICall('OpenRouter', m, mode), 'skipped', 'deadline'); break; }
     if (skipSources.has(getShortModelName(model))) {
-      console.log(`[AI] ${model} skipped: produced the rejected draft`);
-      note(`${label}: skipped (produced the rejected draft)`);
-      finishAICall(call, 'skipped', 'produced the rejected draft');
+      const why = skipReasons[getShortModelName(model)] || 'produced the rejected draft';
+      console.log(`[AI] ${model} skipped: ${why}`);
+      note(`${label}: skipped (${why})`);
+      finishAICall(call, 'skipped', why);
       continue;
     }
     // v6.1.31: reserve = caps of the models after this one PLUS the
@@ -861,7 +869,7 @@ ${y.fearGreed != null ? `Fear & Greed: ${y.fearGreed}/100` : ''}
 Write the analysis now.`;
 }
 
-export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
+export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIRateLimitedSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // v6 AI PRODUCTS — prompts + grounding/structure validation (§3)

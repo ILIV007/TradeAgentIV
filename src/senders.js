@@ -2,7 +2,7 @@
 import { COINS, ALERT_PRESETS, VERSION } from './config.js';
 import { fmt, esc } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
-import { getAIAnalysis, getLastAIFailureReasons, getLastAITimedOutSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
+import { getAIAnalysis, getLastAIFailureReasons, getLastAIRateLimitedSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
 import { sendMessage, sendRich, sendPoll, sendChannelStickerDetailed, tgMethod } from './telegram.js';
 import { dedupSend, recordProductRun, DEDUP_SKIPPED, sendOutcome, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
@@ -12,6 +12,11 @@ import { L, footerClassic, regimeName, dateStr } from './i18n.js';
 import { makeRunContext, childRun, formatAdminReport } from './reports.js';
 
 async function getLang(env) { const l = await getConfig(env, 'lang', 'en'); return l === 'fa' ? 'fa' : 'en'; }
+async function persistAIDiagnostics(env, run, outcome, diags) {
+  const clean = d => d ? { ...d, validation: d.validation ? { errors: d.validation.errors, source: d.validation.source, truncated: d.validation.truncated } : null } : null;
+  const list = (Array.isArray(diags) ? diags : [diags]).filter(Boolean).map(clean);
+  if (list.length) try { await kvPutJSON(env, 'ai:lastDiagnostics', { ...list.at(-1), attempts: list, job: run.job, outcome, version: VERSION }, 30 * 86400); } catch {}
+}
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // 18. ALERTS KV & LOGIC
@@ -307,7 +312,7 @@ async function sendChannelAI(env, customPrompt = null, run = makeRunContext(cust
 
     // Dec 15 19:30 diagnostics lived only in the admin PV; persist the
     // secret-free chain record (no draft) before any send/notify.
-    try { const d = getLastAIRunDiagnostics(); if (d) await kvPutJSON(env, 'ai:lastDiagnostics', { ...d, validation: d.validation ? { errors: d.validation.errors, source: d.validation.source, truncated: d.validation.truncated } : null, job: run.job, outcome: aiResult ? 'draft accepted' : 'no post', version: VERSION }, 30 * 86400); } catch {}
+    await persistAIDiagnostics(env, run, aiResult ? 'draft accepted' : 'no post', getLastAIRunDiagnostics());
     if (!aiResult) {
       console.error('[AI] Analysis failed from all providers; staying silent in channel');
       await notifyAdmin(env, formatAdminReport({ title: 'AI analysis failed', run, outcome: 'no channel post', details: aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI') }));
@@ -516,7 +521,8 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
     const firstSource = result?.source || getLastAIValidation()?.source || null;
     const firstErrors = v?.errors || [];
     const firstReasons = getLastAIFailureReasons();
-    const firstTimedOut = getLastAITimedOutSources();
+    const firstRateLimited = getLastAIRateLimitedSources();
+    const firstValidation = getLastAIValidation();
     const firstDiagnostics = getLastAIRunDiagnostics();
     if (!v?.ok) {
       const errs = v ? v.errors.join('; ') : 'AI unavailable';
@@ -534,12 +540,14 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
           const retryPrompt = firstErrors.length
             ? `${prompt}\n\nIMPORTANT: a previous draft was rejected (${errs}). Rewrite completely, fixing every issue.`
             : prompt;
-          // v6.1.30: rotate past attempt 1's deterministic failures too
-          // (Workers AI timeout, Nemotron aborted) — re-running them ate
-          // the retry on Dec 8/9/10. Gemini stays: its 503 is transient
-          // and the Dec 11 13:00 retry save came from Gemini itself.
-          const skipRetry = [...new Set([firstSource, ...firstTimedOut].filter((x) => x && x !== 'Gemini'))]; // v6.1.32: NEVER skip Gemini — an invalid Gemini draft used to ban Google from its own retry
-          result = await getAIAnalysis(env, retryPrompt, { raw: true, skipSources: skipRetry, deadline: flagshipDeadline, validateDraft });
+          // Only an actual validator-rejected draft bans its producer.
+          // Timeouts and truncated responses stay eligible in the remaining
+          // budget (Dec 15 21:00 both were skipped with 37s left); a 429
+          // is remembered accurately and never retried this slot.
+          const rejected = firstValidation?.draft && !firstValidation.truncated ? firstValidation.source : null;
+          const skipRetry = [rejected].filter((x) => x && x !== 'Gemini');
+          const skipReasons = Object.fromEntries(firstRateLimited.filter((x) => x !== 'Gemini').map((x) => [x, 'HTTP 429 in attempt 1']));
+          result = await getAIAnalysis(env, retryPrompt, { raw: true, skipSources: skipRetry, skipReasons, deadline: flagshipDeadline, validateDraft });
         } catch (e) {
           // A throwing retry used to die silently with no record and no
           // notice; fall through to the failure branch below, which records
@@ -557,6 +565,7 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
         }
       }
     }
+    await persistAIDiagnostics(env, run, v?.ok ? 'draft accepted' : 'no post', [firstDiagnostics, secondDiagnostics]);
     const attemptCalls = [{ attempt: 1, calls: firstDiagnostics?.calls || [], error: attempt1Error }, ...(attempt === 2 ? [{ attempt: 2, calls: secondDiagnostics?.calls || [], error: attempt2Error }] : [])];
     if (!v?.ok) {
       const reasons = getLastAIFailureReasons();

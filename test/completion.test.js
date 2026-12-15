@@ -151,7 +151,7 @@ test('v6.1.34 flagship history records validated and send_failed', async () => {
     await assert.rejects(()=>sendChannelFlagship(env,state()));
     const runs=JSON.parse(await store.get('flagship:runs'));
     assert.deepEqual(runs.map(r=>r.outcome),['validated','send_failed']);
-    assert.equal(runs[1].version,'6.1.40'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
+    assert.equal(runs[1].version,'6.1.41'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
   } finally { globalThis.fetch=old; }
 });
 
@@ -244,4 +244,29 @@ test('v6.1.34 review: winningCall is only the accepted call; Persian Rich escape
   } finally { globalThis.fetch=old; }
   const h=buildRichAIAnalysis({text:'<b>Market Overview</b> Calm.\n---PERSIAN---\n• <b>حکم</b> A & B <script>',source:'Gemini'},{date:'2026-12-12',mode:'Normal'},null);
   assert.ok(h.includes('<b>حکم</b> A &amp; B &lt;script&gt;') && !h.includes('&amp;amp;'), h);
+});
+
+test('v6.1.41 flagship retry: timeout/truncated stay eligible, 429 remembered, diagnostics persisted', async () => {
+  const { sendChannelFlagship } = await import('../src/senders.js');
+  const { __resetGeminiGeoBlock } = await import('../src/ai.js'); __resetGeminiGeoBlock();
+  const old=globalThis.fetch, store=kv(), calls=[];
+  globalThis.fetch=async(url,o={})=>{ const u=String(url);
+    if(u.includes('generativelanguage')) return res('high demand',503);
+    if(u.includes('openrouter')) { const m=JSON.parse(o.body).model; calls.push(m);
+      if(m.includes('nemotron')) { if(calls.filter(x=>x.includes('nemotron')).length===1) throw new Error('Aborted (time cap)'); return res('boom',500); }
+      if(m.includes('gemma')) return res('rate limited',429);
+      return calls.filter(x=>x==='openrouter/free').length===1
+        ? res({choices:[{message:{content:'cut off'},finish_reason:'length'}]})
+        : res({choices:[{message:{content:draft},finish_reason:'stop'}]}); }
+    if(u.includes('getStickerSet')) return res({ok:true,result:{stickers:[]}});
+    return res({ok:true,result:{message_id:55}}); };
+  try { const env={TELEGRAM_BOT_TOKEN:'t',TELEGRAM_CHANNEL_ID:'-1',ADMIN_CHAT_ID:'9',GEMINI_API_KEY:'g',OPENROUTER_API_KEY:'o',ALERTS_KV:store};
+    await sendChannelFlagship(env,state());
+    assert.equal(calls.filter(x=>x.includes('nemotron')).length,2,'timed-out Nemotron retried');
+    assert.equal(calls.filter(x=>x.includes('gemma')).length,1,'429 Gemma never retried');
+    assert.equal(calls.filter(x=>x==='openrouter/free').length,2,'truncated free router retried');
+    const d=JSON.parse(await store.get('ai:lastDiagnostics'));
+    assert.equal(d.attempts.length,2); assert.ok(JSON.stringify(d).includes('HTTP 429 in attempt 1'));
+    assert.ok(!JSON.stringify(d.attempts[1]).includes('produced the rejected draft'));
+  } finally { globalThis.fetch=old; }
 });
