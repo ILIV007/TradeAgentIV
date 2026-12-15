@@ -17,7 +17,7 @@ async function tgMethod(token, method, body) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
-      }, 15000);
+      }, NON_IDEMPOTENT.has(method) ? 30000 : 15000);
       const d = await r.json();
       if (!d.ok) {
         const err = new Error(d.description || `TG ${method} error`);
@@ -25,6 +25,13 @@ async function tgMethod(token, method, body) {
       }
       return d;
     } catch (e) {
+      // A bare "Timeout after 15000ms" hid the source on 2026-12-15, when
+      // the price Rich post had actually landed (channel message 14258).
+      if (!String(e.message || '').startsWith(`Telegram ${method}:`)) e.message = `Telegram ${method}: ${e.message || 'unknown error'}`;
+      if (NON_IDEMPOTENT.has(method) && (e.code >= 500 || !e.code)) {
+        e.ambiguous = true;
+        if (!e.message.includes('(ambiguous;')) e.message += ' (ambiguous; may have posted, not retried)';
+      }
       const msg = (e.message || '').toLowerCase();
       if (msg.includes('not modified')) throw e;
       if (e.code === 429 && !retried429 && i < 2) {

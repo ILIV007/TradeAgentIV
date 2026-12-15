@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.38] — 2026-12-15
+
+### Fixed — ambiguous Telegram send timeouts are truthful
+
+The 08:00 Tehran price snapshot reported a bare 15s timeout, but the Rich post had landed as channel message 14258 and the macro calendar followed as 14259. Non-idempotent Telegram sends now get 30s, errors name the exact Telegram method, and a timeout/network/5xx is marked ambiguous, never retried, dedup-stamped and recorded as `unknown` instead of a definite failure. Cron patterns are unchanged.
+
 ## [6.1.37] — 2026-12-14
 
 ### Added — Macro Watch/Event Flash enabled on verified actuals

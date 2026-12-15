@@ -133,9 +133,9 @@ async function dedupSend(env, type, fn, { lockMs = 300000, renewMs = 60000 } = {
     clearInterval(renewal);
     // A partial chunked post is already live: stamp it like a send, or the
     // next attempt duplicates the chunks that landed.
-    try { if (e?._messages?.length) await env.ALERTS_KV.put(key, String(Date.now()), { expirationTtl: 900 }); } catch {}
+    try { if (e?._messages?.length || e?.ambiguous) await env.ALERTS_KV.put(key, String(Date.now()), { expirationTtl: 900 }); } catch {}
     try { await deleteOwnLock(); } catch {}
-    await recordProductRun(env, type, e?.partial ? 'partial' : 'failed', e?._messages || null, e);
+    await recordProductRun(env, type, e?.partial ? 'partial' : e?.ambiguous ? 'unknown' : 'failed', e?._messages || null, e);
     throw e;
   }
   clearInterval(renewal);
