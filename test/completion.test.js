@@ -92,7 +92,12 @@ test('v6.1.34 Telegram: 429 once, ambiguous send not retried, split bound', asyn
   globalThis.fetch=async()=>{ n++; return n===1?res({ok:false,error_code:429,description:'slow',parameters:{retry_after:0}},429):res({ok:true,result:{message_id:1}}); };
   try { assert.equal((await tgMethod('t','sendMessage',{})).result.message_id,1); assert.equal(n,2);
     n=0; globalThis.fetch=async()=>{n++; throw new Error('Timeout after 15000ms');};
-    await assert.rejects(()=>tgMethod('t','sendMessage',{})); assert.equal(n,1);
+    await assert.rejects(()=>tgMethod('t','sendRichMessage',{}),
+      (e)=>e.ambiguous===true && e.message==='Telegram sendRichMessage: Timeout after 15000ms (ambiguous; may have posted, not retried)'); assert.equal(n,1);
+    const { dedupSend } = await import('../src/store.js'); const store=kv();
+    await assert.rejects(()=>dedupSend({ALERTS_KV:store},'price',()=>tgMethod('t','sendRichMessage',{})));
+    assert.ok(await store.get('dedup:send:price'),'ambiguous send is dedup-stamped');
+    const rec=[...store._m.entries()].find(([k])=>k.startsWith('product:run:')); assert.equal(JSON.parse(rec[1]).outcome,'unknown');
     assert.ok(splitTelegramHtml('<blockquote>'+('word '.repeat(2000))+'</blockquote>').every(x=>x.length<=4096));
   } finally { globalThis.fetch=old; }
 });
@@ -146,7 +151,7 @@ test('v6.1.34 flagship history records validated and send_failed', async () => {
     await assert.rejects(()=>sendChannelFlagship(env,state()));
     const runs=JSON.parse(await store.get('flagship:runs'));
     assert.deepEqual(runs.map(r=>r.outcome),['validated','send_failed']);
-    assert.equal(runs[1].version,'6.1.37'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
+    assert.equal(runs[1].version,'6.1.38'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
   } finally { globalThis.fetch=old; }
 });
 
