@@ -225,7 +225,7 @@ function buildCompletionPrompt(prompt, partial) {
 
 function buildRepairPrompt(prompt, outcome) {
   const errors = (outcome?.errors?.length ? outcome.errors : ['the response was incomplete or invalid']).join('; ');
-  return `${prompt}\n\nIMPORTANT — REPAIR, DO NOT START A DIFFERENT ANALYSIS: your previous response was rejected for exactly these reasons: ${errors}. Return the COMPLETE corrected response in the exact format above. Fix every listed issue, keep every number grounded in the DATA, remove or replace any ungrounded number with a DATA figure, and include every mandatory section and label. No preamble or explanation.${outcome?.draft ? `\n\nREJECTED RESPONSE:\n${outcome.draft}` : ''}`;
+  return `${prompt}\n\nIMPORTANT — REPAIR, DO NOT START A DIFFERENT ANALYSIS: your previous response was rejected for exactly these reasons: ${errors}. Return the COMPLETE corrected response in the exact format above. Fix every listed issue, keep every number grounded in the DATA, DELETE every bracketed ungrounded number exactly as written (do not repeat it in any language or unit), or copy a DATA figure verbatim including its $ and K/M/B/T suffix, and include every mandatory section and label. No preamble or explanation.${outcome?.draft ? `\n\nREJECTED RESPONSE:\n${outcome.draft}` : ''}`;
 }
 
 function joinPartial(head, tail) {
@@ -469,7 +469,7 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   const waits = opts?.geminiWaitsMs || [4000, 12000];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const callGemini = async (p, url, name, label, extra = {}) => {
-    const cap = Math.max(2000, Math.min(18000, remain() - fallbackReserve));
+    const cap = Math.max(2000, Math.min(extra.capMs || 18000, remain() - fallbackReserve));
     return await tryGeminiDirect(env, p, url, name, raw, { timeoutMs: cap, validateDraft: opts.validateDraft, deadline, signal: stepSignal(cap), label, ...extra });
   };
 
@@ -498,9 +498,9 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     // A different Google model can have capacity when Flash-Lite does not;
     // it comes before any external fallback, and also gets one repair.
     if (remain() > fallbackReserve + 3000 && Date.now() >= geminiGeoBlockedUntil) {
-      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low', mode: 'initial' });
+      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low', mode: 'initial', capMs: 30000 });
       if (!text && lastGeminiOutcome?.kind === 'invalid' && remain() > fallbackReserve + 5000) {
-        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low', mode: 'repair 1' });
+        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low', mode: 'repair 1', capMs: 30000 });
       }
       if (text) return await geminiResult(text);
     } else finishAICall(beginAICall('Google', 'gemini-3.6-flash'), 'skipped', Date.now() < geminiGeoBlockedUntil ? 'geo-blocked' : 'budget reserve');
@@ -509,14 +509,14 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   lastAIRun.fallbackRan = true;
   // Emergency net only, inside the reserve: Groq (when keyed), Nemotron,
   // Gemma, free router. Per-step signals bound stalled bodies (v6.1.31).
-  const groqCap = stepCap(8000, 12000);
+  const groqCap = stepCap(10000, 20000);
   if (skip.has('Groq')) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'skipSources');
   else if (remain() <= 3000) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'deadline');
   const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
   if (groq) return await accept(groq, 'Groq');
-  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [9000], 11000);
+  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [25000], 15000);
   if (orNemotron) return doneChain(orNemotron);
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [7000, 5000], 0);
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [15000, 20000], 0);
   if (orFree) return doneChain(orFree);
   console.log('[AI] All AI sources failed');
   lastWinningCall = null; // nothing was accepted, so diagnostics name no winner
@@ -829,7 +829,7 @@ Then a line containing only:
 Then the Persian summary: a <b>خلاصه بازار</b> heading followed by exactly 7 bullets (•), each one line, dense, same meaning as the English — no additions, no omissions.`}
 
 Five hard rules:
-1. Analyze ONLY the data below. Never invent support/resistance levels, price targets, or events.
+1. Analyze ONLY the data below. Never invent support/resistance levels, price targets, or events. Copy every figure EXACTLY as printed, including $ and K/M/B/T suffix, in English and Persian; never translate, rescale or add precision to a unit.
 2. Telegram HTML only (<b>, <i>). No markdown syntax anywhere — it renders broken.
 3. Never contradict the emotion state: stress risk in FOMO/PANIC, opportunity in FEAR.
 4. Complete every section; total under 700 words; compare 24h moves against 7d/30d trends.
@@ -1088,9 +1088,9 @@ function extractNumbers(text) {
   const cleaned = normDigits(text).replace(/\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?Z?)?/g, ' ').replace(/\d{1,2}:\d{2}/g, ' ').replace(/===?[A-Z:]+===/g, ' ')
     .replace(/\b\d+(?:\s+|-)?(?:h|hr|hrs|hours?|d|days?|w|weeks?|mins?|minutes?)\b/gi, ' ').replace(/\d+\s*(?:ساعته|ساعت|روزه|روز|هفته|دقیقه|س(?=[\s/،).])|ر(?=[\s/،).]))/g, ' ');
   const out = [];
-  for (const m of cleaned.matchAll(/\$?\s?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?([kKmMbBtT](?![A-Za-z])|thousand|million|billion|trillion)?/gi)) {
+  for (const m of cleaned.matchAll(/\$?\s?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)\s?([kKmMbBtT](?![A-Za-z])|thousand|million|billion|trillion|هزار|میلیون|میلیارد|تریلیون)?/gi)) {
     let n = parseFloat(m[1].replace(/,/g, ''));
-    if (m[2]) n *= { k: 1e3, thousand: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9, t: 1e12, trillion: 1e12 }[m[2].toLowerCase()];
+    if (m[2]) n *= { k: 1e3, thousand: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9, t: 1e12, trillion: 1e12, 'هزار': 1e3, 'میلیون': 1e6, 'میلیارد': 1e9, 'تریلیون': 1e12 }[m[2].toLowerCase()];
     out.push(n);
   }
   return out;

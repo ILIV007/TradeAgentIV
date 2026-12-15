@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeRunContext, formatAdminReport } from '../src/reports.js';
-import { getAIAnalysis, getLastAIRunDiagnostics, aiDiagnosticsDetails } from '../src/ai.js';
+import { getAIAnalysis, getLastAIRunDiagnostics, aiDiagnosticsDetails, extractNumbers, validateGrounded } from '../src/ai.js';
 import { sendChannelTrending } from '../src/senders.js';
 
 const slot = Date.parse('2026-12-12T08:00:00.000Z');
@@ -9,7 +9,7 @@ const slot = Date.parse('2026-12-12T08:00:00.000Z');
 test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
   const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
   const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
-  assert.match(text, /version: v6\.1\.38/);
+  assert.match(text, /version: v6\.1\.39/);
   assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
   assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
   assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
@@ -69,4 +69,14 @@ test('AI diagnostics preserve retry labels and timeout status', () => {
   const lines = aiDiagnosticsDetails({ startedTs: slot, deadline: slot + 60000, finishedTs: slot + 20000, fallbackRan: false, reasons: ['Google gemini-3.5-flash-lite #1 retry 1: Timeout after 20000ms'], validation: null }, 'AI').join('\n');
   assert.match(lines, /retry 1: Timeout after 20000ms/);
   assert.match(lines, /remaining: 40\.0s; emergency fallback: did not run/);
+});
+
+
+test('Persian units ground exact live volume and reports fold details', () => {
+  assert.deepEqual(extractNumbers('حجم ۷۰.۷۲ میلیارد دلار و ۱.۶۶ تریلیون'), [70.72e9, 1.66e12]);
+  assert.equal(validateGrounded('حجم 70.72 میلیارد دلار', { prices: [], global: { volume24h: 70720470044.27441 }, news: [] }).ok, true);
+  const text = formatAdminReport({ title: 'AI analysis failed', run: makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot }), outcome: 'no channel post', finishedTs: slot + 46000, details: ['AI started: exact', 'validation errors: ungrounded numbers: [1]', 'validation errors: ungrounded numbers: [1]'] });
+  assert.ok(text.indexOf('validation errors') < text.indexOf('<blockquote expandable>'));
+  assert.equal(text.match(/validation errors/g).length, 1);
+  assert.match(text, /<blockquote expandable>[\s\S]*scheduled slot:[\s\S]*<\/blockquote>$/);
 });

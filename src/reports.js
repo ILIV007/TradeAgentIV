@@ -42,30 +42,32 @@ function formatAdminReport({ title, run, outcome, details = [], finishedTs = Dat
   const scheduled = r.scheduledTs
     ? `${formatTehran(r.scheduledTs)} (${new Date(r.scheduledTs).toISOString()})`
     : 'none (manual run)';
-  const head = [
+  const clean = [...new Set(details.filter(Boolean).map((d) => safeReportText(d, 380)))];
+  const cause = clean.find((d) => /^(validation errors?|error):/i.test(d)) || clean.find((d) => /^(source|status|pattern|KV):/i.test(d));
+  const summary = [
     `⚠️ <b>${esc(safeReportText(title, 120))}</b>`,
-    `• version: v${VERSION}`,
-    `• job: ${esc(safeReportText(r.job, 100))}`,
-    `• trigger: ${r.trigger === 'scheduled' ? `scheduled cron (${esc(r.cron || 'unknown')})` : 'manual'}`,
-    `• scheduled slot: ${scheduled}`,
-    `• started: ${formatTehran(r.startedTs)} (${new Date(r.startedTs).toISOString()})`,
-    `• finished: ${formatTehran(finishedTs)} (${new Date(finishedTs).toISOString()})`,
-    `• duration: ${formatDuration(finishedTs - r.startedTs)}`,
-    `• outcome: ${esc(safeReportText(outcome, 160))}`,
+    `${esc(safeReportText(r.job, 100))} · ${formatTehran(r.startedTs).slice(11, 19)} Tehran · ${esc(safeReportText(outcome, 160))}`,
+    ...(cause ? [esc(cause)] : []),
   ];
-  const lines = details.filter(Boolean).map((d) => `• ${esc(safeReportText(d, 380))}`);
-  let text = [...head, ...lines].join('\n');
-  // Telegram's text limit is 4096. Keep the context and the beginning/end
-  // of the diagnosis (the end carries fallback/final-budget evidence).
-  if (text.length > 3900) {
+  const context = [
+    `version: v${VERSION}`,
+    `job: ${safeReportText(r.job, 100)}`,
+    `trigger: ${r.trigger === 'scheduled' ? `scheduled cron (${r.cron || 'unknown'})` : 'manual'}`,
+    `scheduled slot: ${scheduled}`,
+    `started: ${formatTehran(r.startedTs)} (${new Date(r.startedTs).toISOString()})`,
+    `finished: ${formatTehran(finishedTs)} (${new Date(finishedTs).toISOString()})`,
+    `duration: ${formatDuration(finishedTs - r.startedTs)}`,
+    `outcome: ${safeReportText(outcome, 160)}`,
+    ...clean.filter((d) => d !== cause),
+  ].map((d) => `• ${esc(d)}`);
+  const render = (lines) => [...summary, `<blockquote expandable>${lines.join('\n')}</blockquote>`].join('\n');
+  let lines = context;
+  if (render(lines).length > 3900) {
     const kept = [...lines];
-    while (kept.length > 2 && [...head, ...kept.slice(0, Math.ceil(kept.length / 2)), '• … middle details omitted for Telegram length …', ...kept.slice(Math.ceil(kept.length / 2))].join('\n').length > 3900) {
-      kept.splice(Math.floor(kept.length / 2), 1);
-    }
-    const half = Math.ceil(kept.length / 2);
-    text = [...head, ...kept.slice(0, half), '• … middle details omitted for Telegram length …', ...kept.slice(half)].join('\n').slice(0, 3900);
+    while (kept.length > 10 && render([...kept.slice(0, 8), '• … middle details omitted for Telegram length …', ...kept.slice(8)]).length > 3900) kept.splice(8 + Math.floor((kept.length - 8) / 2), 1);
+    lines = [...kept.slice(0, 8), '• … middle details omitted for Telegram length …', ...kept.slice(8)];
   }
-  return text;
+  return render(lines);
 }
 
 export { formatTehran, formatDuration, makeRunContext, childRun, safeReportText, formatAdminReport };

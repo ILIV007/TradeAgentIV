@@ -44,7 +44,7 @@ function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
   // (once:true) and the controller is garbage-collected with the chain,
   // so leaving it attached is not a leak.
   const timedOut = (e) => e?.name === 'AbortError'
-    ? new Error(ext?.aborted ? 'Aborted (chain deadline)' : `Timeout after ${timeoutMs}ms`) : e;
+    ? new Error(ext?.aborted ? 'Aborted (time cap)' : `Timeout after ${timeoutMs}ms`) : e;
   return fetch(url, { ...options, signal: controller.signal })
     .then((res) => {
       // Headers are not completion: keep the same timer wired through the

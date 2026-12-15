@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.39] — 2026-12-15
+
+### Fixed — Persian numeric units, AI time allocation and tidy admin reports
+
+The 11:30 Tehran bundle rejected 70.72 although KV volume was exactly $70.72B: Persian thousand/million/billion/trillion units now scale like English units, prompts require verbatim DATA figures, and repairs must delete bracketed ungrounded numbers. Gemini 3.6 and emergency models can use budget left by fast failures instead of fixed 18/9/5s caps. Admin reports show a compact job/time/outcome/cause summary with exact context in a Telegram expandable blockquote. Cron patterns are unchanged.
+
 ## [6.1.38] — 2026-12-15
 
 ### Fixed — ambiguous Telegram send timeouts are truthful
