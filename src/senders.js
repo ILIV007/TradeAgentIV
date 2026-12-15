@@ -305,6 +305,9 @@ async function sendChannelAI(env, customPrompt = null, run = makeRunContext(cust
       aiResult = await getAIAnalysis(env, prompt, { validateDraft: bundleValidateDraft(today, yesterday, emotion) });
     }
 
+    // Dec 15 19:30 diagnostics lived only in the admin PV; persist the
+    // secret-free chain record (no draft) before any send/notify.
+    try { const d = getLastAIRunDiagnostics(); if (d) await kvPutJSON(env, 'ai:lastDiagnostics', { ...d, validation: d.validation ? { errors: d.validation.errors, source: d.validation.source, truncated: d.validation.truncated } : null, job: run.job, outcome: aiResult ? 'draft accepted' : 'no post', version: VERSION }, 30 * 86400); } catch {}
     if (!aiResult) {
       console.error('[AI] Analysis failed from all providers; staying silent in channel');
       await notifyAdmin(env, formatAdminReport({ title: 'AI analysis failed', run, outcome: 'no channel post', details: aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI') }));
