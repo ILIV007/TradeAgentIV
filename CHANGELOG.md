@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.42] — 2026-12-16
+
+### Fixed — Event Flash AI budget
+
+Flash gets 60s with no Gemini 503 retry, 12s Google caps and 36s reserved; fallback models share the time actually remaining instead of ~2s fixed-reserve caps, and 429/503 providers are skipped for later flashes in the same tick. Chain, validator and cron patterns unchanged.
+
 ## [6.1.41] — 2026-12-15
 
 ### Fixed — flagship retry eligibility and diagnostics

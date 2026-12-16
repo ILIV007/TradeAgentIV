@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { makeRunContext, formatAdminReport } from '../src/reports.js';
-import { getAIAnalysis, getLastAIRunDiagnostics, aiDiagnosticsDetails, extractNumbers, validateGrounded } from '../src/ai.js';
+import { getAIAnalysis, getLastAIRunDiagnostics, aiDiagnosticsDetails, extractNumbers, validateGrounded, fallbackShare } from '../src/ai.js';
 import { sendChannelTrending } from '../src/senders.js';
 
 const slot = Date.parse('2026-12-12T08:00:00.000Z');
@@ -9,7 +9,7 @@ const slot = Date.parse('2026-12-12T08:00:00.000Z');
 test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
   const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
   const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
-  assert.match(text, /version: v6\.1\.41/);
+  assert.match(text, /version: v6\.1\.42/);
   assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
   assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
   assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
@@ -97,5 +97,19 @@ test('v6.1.40 chain: timeout gets no same-model retry, Google 429 stops Google',
     assert.ok(!x.calls.includes('3.6') && x.calls.filter(c => c === 'lite').length === 1, '429 stops Google');
     x = await run(() => ({ ok: false, status: 503, text: async () => 'high demand' }));
     assert.deepEqual(x.calls.slice(0, 3), ['lite', 'lite', '3.6'], 'one quick 5xx retry only');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.42 flash budget: real fallback shares, no Gemini 503 retry', async () => {
+  assert.equal(fallbackShare(36000, 18000, 0.4), 14400);
+  assert.equal(fallbackShare(21600, 12000, 0.45), 9720);
+  const realFetch = globalThis.fetch, calls = [];
+  globalThis.fetch = async (url, o = {}) => { const u = String(url);
+    if (u.includes('generativelanguage')) { calls.push(u.includes('3.6') ? '3.6' : 'lite'); return { ok: false, status: 503, text: async () => 'high demand' }; }
+    calls.push(JSON.parse(o.body).model);
+    return { ok: true, status: 200, json: async () => ({ choices: [{ message: { content: 'word '.repeat(80) }, finish_reason: 'stop' }] }), text: async () => '' }; };
+  try {
+    await getAIAnalysis({ GEMINI_API_KEY: 'x', OPENROUTER_API_KEY: 'x' }, 'p', { raw: true, deadline: Date.now() + 60000, geminiWaitsMs: [], geminiCapMs: 12000, fallbackReserveMs: 36000, skipReasons: { Gemma: 'HTTP 429 earlier this tick' } });
+    assert.deepEqual(calls.slice(0, 2), ['lite', '3.6']);
   } finally { globalThis.fetch = realFetch; }
 });

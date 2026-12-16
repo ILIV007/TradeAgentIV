@@ -679,6 +679,7 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
     markers.flashBaselineAt = now; await saveMarkers();
   }
   const seen = new Set();
+  const flashSkipReasons = {}; // 429/503 providers stay out for later flashes this tick
   for (const e of events) {
     const key = macroKey(e);
     if (seen.has(key)) continue;
@@ -693,11 +694,12 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
     }
     if (e.actual && e.ts <= now && now - e.ts <= 3 * 3600000 && !markers.flashed.includes(key)) {
       const s = shared ?? await getFreshState(env);
-      // v6.1.24: the flash AI call runs BEFORE the flagship dispatch on the
-      // same tick and used the default 90s deadline — bound to 45s so a
-      // flashed event cannot stall the flagship's start.
+      // Flash runs before flagship dispatch: 60s, no Gemini 503 retry,
+      // 12s Google caps, 36s reserved so fallbacks get real shares.
       const flashRun = childRun(run, `event flash: ${e.title}`);
-      const aiResult = await getAIAnalysis(env, buildFlashPrompt(s, e, lang), { raw: true, deadline: Date.now() + 45000 });
+      const aiResult = await getAIAnalysis(env, buildFlashPrompt(s, e, lang), { raw: true, deadline: Date.now() + 60000, geminiWaitsMs: [], geminiCapMs: 12000, fallbackReserveMs: 36000, skipReasons: flashSkipReasons });
+      for (const src of getLastAIRateLimitedSources()) flashSkipReasons[src] = 'HTTP 429 earlier this tick';
+      if (aiResult?.source !== 'Gemini' && getLastAIFailureReasons().some((r) => /gemini.*HTTP 503/i.test(r))) flashSkipReasons.Gemini = 'HTTP 503 earlier this tick';
       let aiText = aiResult?.text ?? null;
       const grounded = aiText ? validateGrounded(aiText, s, [e]) : null;
       if (aiText && !grounded.ok) aiText = null;
