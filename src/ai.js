@@ -66,6 +66,8 @@ let lastAIFailedSources = new Set();
 let lastAITimedOutSources = new Set();
 let lastAIRateLimitedSources = new Set();
 function getLastAIRateLimitedSources() { return [...lastAIRateLimitedSources]; }
+// Fixed caps+reserves starved short chains (Dec 16 flash: Nemotron/Gemma got ~2s each); share what actually remains.
+const fallbackShare = (remainMs, capMs, frac) => Math.max(0, Math.floor(Math.min(capMs, remainMs * frac)));
 function getLastAIFailedSources() { return [...lastAIFailedSources]; }
 function getLastAITimedOutSources() { return [...lastAITimedOutSources]; }
 // v6.1.26: the last draft the chain validated and rejected in-flight, with
@@ -473,11 +475,11 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   };
 
   const totalMs = remain();
-  const fallbackReserve = Math.min(40000, Math.max(0, totalMs * 0.45));
+  const fallbackReserve = Math.min(opts.fallbackReserveMs || 40000, Math.max(0, opts.fallbackReserveMs ? totalMs : totalMs * 0.45));
   const waits = (opts?.geminiWaitsMs || [1000]).slice(0, 1);
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const callGemini = async (p, url, name, label, extra = {}) => {
-    const cap = Math.max(2000, Math.min(extra.capMs || 18000, remain() - fallbackReserve));
+    const cap = Math.max(2000, Math.min(extra.capMs || 18000, opts.geminiCapMs || Infinity, remain() - fallbackReserve));
     return await tryGeminiDirect(env, p, url, name, raw, { timeoutMs: cap, validateDraft: opts.validateDraft, deadline, signal: stepSignal(cap), label, ...extra });
   };
 
@@ -523,9 +525,11 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   else if (remain() <= 3000) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'deadline');
   const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
   if (groq) return await accept(groq, 'Groq');
-  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [18000], 18000, 'initial', skipReasons);
+  const nemCap = fallbackShare(remain(), 18000, 0.4);
+  const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [nemCap], Math.max(0, remain() - nemCap), 'initial', skipReasons);
   if (orNemotron) return doneChain(orNemotron);
-  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [12000, 20000], 0, 'initial', skipReasons);
+  const gemmaCap = fallbackShare(remain(), 12000, 0.45);
+  const orFree = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free', 'openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [gemmaCap, Math.max(0, remain() - gemmaCap)], 0, 'initial', skipReasons);
   if (orFree) return doneChain(orFree);
   console.log('[AI] All AI sources failed');
   lastWinningCall = null; // nothing was accepted, so diagnostics name no winner
@@ -869,7 +873,7 @@ ${y.fearGreed != null ? `Fear & Greed: ${y.fearGreed}/100` : ''}
 Write the analysis now.`;
 }
 
-export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIRateLimitedSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock };
+export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIRateLimitedSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock, fallbackShare };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // v6 AI PRODUCTS — prompts + grounding/structure validation (§3)
