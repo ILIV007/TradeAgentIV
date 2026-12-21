@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.43] — 2026-12-21
+
+### Fixed — bundle AI budget: capped emergency models, Gemini second pass
+
+Dec 21 19:30 bundle: Gemini 3.5 Flash-Lite 503 (transient capacity) twice, Gemini 3.6 aborted at its cap, Groq unkeyed, Nemotron HTTP 400, Gemma HTTP 429 — then `openrouter/free`, as last model, inherited all 63.8s remaining and aborted at the wall. Every emergency model is now capped (Groq/Nemotron/Gemma/free shares), and after fast fallback failures the chain loops back to Gemini for a second pass (plus a final pass on the slice a capped free router leaves) when Google's failure was transient 503 — never after a Google 429 or geo-block. OpenRouter error reports now keep the upstream provider name/code behind a bare "Provider returned error". Chain order, validator and cron patterns unchanged.
+
 ## [6.1.42] — 2026-12-16
 
 ### Fixed — Event Flash AI budget
