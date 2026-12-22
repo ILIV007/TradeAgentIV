@@ -9,7 +9,7 @@ const slot = Date.parse('2026-12-12T08:00:00.000Z');
 test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
   const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
   const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
-  assert.match(text, /version: v6\.1\.43/);
+  assert.match(text, /version: v6\.1\.44/);
   assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
   assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
   assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
@@ -114,7 +114,7 @@ test('v6.1.42 flash budget: real fallback shares, no Gemini 503 retry', async ()
   } finally { globalThis.fetch = realFetch; }
 });
 
-test('v6.1.43 bundle: transient Gemini 503 loops back after fast fallback failures, free router capped', async () => {
+test('v6.1.44 bundle: transient Gemini 503 loops back after fast fallback failures, free router capped', async () => {
   assert.equal(fallbackShare(63800, 30000, 0.75), 30000, 'free router never inherits all remaining budget');
   const realFetch = globalThis.fetch, calls = [];
   let lite = 0;
