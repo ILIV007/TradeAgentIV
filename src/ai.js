@@ -493,23 +493,34 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // chain can loop back to Gemini after the emergency net fails fast
   // (Dec 21 bundle: 503s, then openrouter/free ate all 63.8s left).
   let googleTransient = false, googleRateLimited = false;
+  // A degenerate stub (too short / empty / truncated) is a provider
+  // failure, not a draft: Dec 22 a 24-char stub went to validator repair,
+  // repair 503'd, and the rescue passes starved. Fresh retry, never repair.
+  const degenerate = (o) => o?.kind === 'invalid' && (o.errors || []).some((e) => /too short|empty response|truncated/i.test(e));
   if (skip.has('Gemini')) finishAICall(beginAICall('Google', 'gemini-3.5-flash-lite'), 'skipped', 'skipSources');
   if (!skip.has('Gemini')) {
-    let p = prompt, transientRetries = 0, repairs = 0, mode = 'initial';
-    for (let call = 1; call <= 4; call++) {
-      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `Google gemini-3.5-flash-lite #${call} ${mode}`, { mode, capMs: mode.startsWith('retry') ? 12000 : 18000 });
+    let p = prompt, transientRetries = 0, repairs = 0, freshRetries = 0, mode = 'initial';
+    for (let call = 1; call <= 5; call++) {
+      const text = await callGemini(p, GEMINI_URL, 'gemini-3.5-flash-lite', `Google gemini-3.5-flash-lite #${call} ${mode}`, { mode, capMs: mode.startsWith('retry') ? 10000 : 18000 });
       if (text) return await geminiResult(text);
       const outcome = lastGeminiOutcome;
       googleRateLimited = outcome?.kind === 'rate-limited';
-      if (outcome?.kind === 'transient') googleTransient = true;
+      if (outcome?.kind === 'transient' || degenerate(outcome)) googleTransient = true;
+      if (degenerate(outcome) && freshRetries < 1 && remain() > fallbackReserve + 5000) {
+        freshRetries++;
+        mode = `retry ${freshRetries}`;
+        p = prompt;
+        continue;
+      }
       if (outcome?.kind === 'transient' && outcome.durationMs < 5000 && transientRetries < waits.length) {
         const wait = waits[transientRetries++];
         if (remain() <= fallbackReserve + wait + 5000) break;
-        mode = `retry ${transientRetries}`;
+        mode = `retry ${freshRetries + transientRetries}`;
+        p = prompt;
         await sleep(wait);
         continue;
       }
-      if (outcome?.kind === 'invalid' && repairs < 2 && remain() > fallbackReserve + 5000) {
+      if (outcome?.kind === 'invalid' && !degenerate(outcome) && repairs < 2 && remain() > fallbackReserve + 5000) {
         repairs++;
         mode = `repair ${repairs}`;
         p = buildRepairPrompt(prompt, outcome);
@@ -520,11 +531,11 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     // A different Google model can have capacity when Flash-Lite does not;
     // it comes before any external fallback, and also gets one repair.
     if (!googleRateLimited && remain() > fallbackReserve + 3000 && Date.now() >= geminiGeoBlockedUntil) {
-      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low', mode: 'initial', capMs: 20000 });
-      if (!text && lastGeminiOutcome?.kind === 'invalid' && remain() > fallbackReserve + 5000) {
-        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low', mode: 'repair 1', capMs: 20000 });
+      let text = await callGemini(prompt, GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash initial', { thinkingLevel: 'low', mode: 'initial', capMs: 14000 });
+      if (!text && lastGeminiOutcome?.kind === 'invalid' && !degenerate(lastGeminiOutcome) && remain() > fallbackReserve + 5000) {
+        text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_FALLBACK_URL, 'gemini-3.6-flash', 'Google gemini-3.6-flash repair 1', { thinkingLevel: 'low', mode: 'repair 1', capMs: 14000 });
       }
-      if (lastGeminiOutcome?.kind === 'transient') googleTransient = true;
+      if (lastGeminiOutcome?.kind === 'transient' || degenerate(lastGeminiOutcome)) googleTransient = true;
       if (lastGeminiOutcome?.kind === 'rate-limited') googleRateLimited = true;
       if (text) return await geminiResult(text);
     } else finishAICall(beginAICall('Google', 'gemini-3.6-flash'), 'skipped', Date.now() < geminiGeoBlockedUntil ? 'geo-blocked' : googleRateLimited ? 'Google 429' : 'budget reserve');
@@ -537,34 +548,37 @@ async function getAIAnalysis(env, prompt, opts = {}) {
   // last model, inherited all 63.8s remaining and aborted at the wall
   // while Gemini's 503 was transient capacity that a later retry — after
   // the fast fallback failures — could have cleared.
-  const groqCap = stepCap(10000, 30000);
+  const groqCap = stepCap(8000, 34000);
   if (skip.has('Groq')) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'skipSources');
   else if (remain() <= 3000) finishAICall(beginAICall('Groq', GROQ_MODEL), 'skipped', 'deadline');
   const groq = !skip.has('Groq') && remain() > 3000 ? await tryGroq(env, prompt, raw, groqCap, { validateDraft: opts.validateDraft, deadline, signal: stepSignal(groqCap) }) : null;
   if (groq) return await accept(groq, 'Groq');
-  const nemCap = fallbackShare(remain(), 15000, 0.3);
+  // Emergency caps reserve a real second Gemini pass (Dec 22: Nemotron
+  // abort 14.2s + free abort 23.2s left the rescue passes at +57s/+82s).
+  const rescueReserve = googleTransient && !googleRateLimited && !skip.has('Gemini') ? 20000 : 0;
+  const nemCap = fallbackShare(Math.max(0, remain() - rescueReserve), 12000, 0.4);
   const orNemotron = await tryOpenRouter(env, prompt, ['nvidia/nemotron-3-ultra-550b-a55b:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [nemCap], Math.max(0, remain() - nemCap), 'initial', skipReasons);
   if (orNemotron) return doneChain(orNemotron);
-  const gemmaCap = fallbackShare(remain(), 10000, 0.3);
+  const gemmaCap = fallbackShare(Math.max(0, remain() - rescueReserve), 8000, 0.4);
   const orGemma = await tryOpenRouter(env, prompt, ['google/gemma-4-31b-it:free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [gemmaCap], Math.max(0, remain() - gemmaCap), 'initial', skipReasons);
   if (orGemma) return doneChain(orGemma);
   // Second Gemini pass: the emergency net failed fast and Google's 503
-  // was transient — capacity may be back. Reserve 15s for the free router.
+  // was transient — capacity may be back. Reserve 10s for the free router.
   const geminiEligible = googleTransient && !googleRateLimited && !skip.has('Gemini') && Date.now() >= geminiGeoBlockedUntil;
-  if (geminiEligible && remain() > 23000) {
-    let text = await callGemini(prompt, GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite second pass', { mode: 'retry 2', capMs: 18000, reserveMs: 15000 });
-    if (!text && lastGeminiOutcome?.kind === 'invalid' && remain() > 20000) {
-      text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite second pass repair 1', { mode: 'repair 1', capMs: 18000, reserveMs: 15000 });
+  if (geminiEligible && remain() > 18000) {
+    let text = await callGemini(prompt, GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite second pass', { mode: 'retry 2', capMs: 15000, reserveMs: 10000 });
+    if (!text && lastGeminiOutcome?.kind === 'invalid' && !degenerate(lastGeminiOutcome) && remain() > 16000) {
+      text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite second pass repair 1', { mode: 'repair 1', capMs: 15000, reserveMs: 10000 });
     }
     if (lastGeminiOutcome?.kind === 'rate-limited') googleRateLimited = true;
     if (text) return await geminiResult(text);
   }
-  const freeCap = fallbackShare(remain(), 30000, 0.75);
+  const freeCap = fallbackShare(remain(), 20000, 0.6);
   const orFree = await tryOpenRouter(env, prompt, ['openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [freeCap], Math.max(0, remain() - freeCap), 'initial', skipReasons);
   if (orFree) return doneChain(orFree);
   // The capped free router left a slice: one last Gemini attempt beats
   // dying with budget unspent when Google's failure was transient.
-  if (geminiEligible && !googleRateLimited && remain() > 7000) {
+  if (geminiEligible && !googleRateLimited && remain() > 6000) {
     const text = await callGemini(prompt, GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite final pass', { mode: 'retry 3', capMs: 18000, reserveMs: 0 });
     if (text) return await geminiResult(text);
   }

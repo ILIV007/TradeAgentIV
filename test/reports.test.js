@@ -138,3 +138,29 @@ test('v6.1.43 bundle: transient Gemini 503 loops back after fast fallback failur
     assert.ok(getLastAIRunDiagnostics().calls.some(c => c.mode === 'retry 2' && c.outcome === 'success'), 'second pass recorded in diagnostics calls');
   } finally { globalThis.fetch = realFetch; }
 });
+
+test('v6.1.44 bundle: too-short stub gets fresh retry not repair, rescue pass saves slot', async () => {
+  const realFetch = globalThis.fetch, calls = [];
+  let lite = 0;
+  const ok = (text) => ({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), text: async () => '' });
+  globalThis.fetch = async (url, o = {}) => { const u = String(url);
+    if (u.includes('generativelanguage')) {
+      if (u.includes('3.6')) { calls.push('3.6'); throw new Error('Aborted (time cap)'); }
+      calls.push('lite'); lite++;
+      if (lite === 1) return ok('<b>Market Overview</b> —'); // Dec 22: 24-char stub
+      if (lite === 2) return { ok: false, status: 503, text: async () => 'high demand' };
+      if (lite === 3) throw new Error('Aborted (time cap)');
+      return ok('word '.repeat(80)); // second pass
+    }
+    const model = JSON.parse(o.body).model; calls.push(model);
+    if (model.includes('nemotron')) throw new Error('Aborted (time cap)');
+    return { ok: false, status: 429, text: async () => 'rate limited' };
+  };
+  try {
+    const r = await getAIAnalysis({ GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' }, 'p', { raw: true, deadline: Date.now() + 90000, geminiWaitsMs: [1] });
+    assert.equal(r.source, 'Gemini', 'second Gemini pass saves the slot');
+    assert.deepEqual(calls, ['lite', 'lite', 'lite', '3.6', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free', 'lite']);
+    assert.ok(!getLastAIRunDiagnostics().calls.some(c => String(c.mode).startsWith('repair')), 'stub never goes to validator repair');
+    assert.ok(getLastAIRunDiagnostics().calls.some(c => c.mode === 'retry 2' && c.outcome === 'success'), 'rescue pass recorded');
+  } finally { globalThis.fetch = realFetch; }
+});
