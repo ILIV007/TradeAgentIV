@@ -9,7 +9,7 @@ const slot = Date.parse('2026-12-12T08:00:00.000Z');
 test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
   const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
   const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
-  assert.match(text, /version: v6\.1\.43/);
+  assert.match(text, /version: v6\.1\.44/);
   assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
   assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
   assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
@@ -114,7 +114,7 @@ test('v6.1.42 flash budget: real fallback shares, no Gemini 503 retry', async ()
   } finally { globalThis.fetch = realFetch; }
 });
 
-test('v6.1.43 bundle: transient Gemini 503 loops back after fast fallback failures, free router capped', async () => {
+test('v6.1.44 bundle: transient Gemini 503 loops back after fast fallback failures, free router capped', async () => {
   assert.equal(fallbackShare(63800, 30000, 0.75), 30000, 'free router never inherits all remaining budget');
   const realFetch = globalThis.fetch, calls = [];
   let lite = 0;
@@ -136,5 +136,31 @@ test('v6.1.43 bundle: transient Gemini 503 loops back after fast fallback failur
     const lines = aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI').join('\n');
     assert.match(lines, /Nemotron.*HTTP 400 — Provider returned error \(NVIDIA 400\)/);
     assert.ok(getLastAIRunDiagnostics().calls.some(c => c.mode === 'retry 2' && c.outcome === 'success'), 'second pass recorded in diagnostics calls');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.44 bundle: too-short stub gets fresh retry not repair, rescue pass saves slot', async () => {
+  const realFetch = globalThis.fetch, calls = [];
+  let lite = 0;
+  const ok = (text) => ({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), text: async () => '' });
+  globalThis.fetch = async (url, o = {}) => { const u = String(url);
+    if (u.includes('generativelanguage')) {
+      if (u.includes('3.6')) { calls.push('3.6'); throw new Error('Aborted (time cap)'); }
+      calls.push('lite'); lite++;
+      if (lite === 1) return ok('<b>Market Overview</b> —'); // Dec 22: 24-char stub
+      if (lite === 2) return { ok: false, status: 503, text: async () => 'high demand' };
+      if (lite === 3) throw new Error('Aborted (time cap)');
+      return ok('word '.repeat(80)); // second pass
+    }
+    const model = JSON.parse(o.body).model; calls.push(model);
+    if (model.includes('nemotron')) throw new Error('Aborted (time cap)');
+    return { ok: false, status: 429, text: async () => 'rate limited' };
+  };
+  try {
+    const r = await getAIAnalysis({ GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' }, 'p', { raw: true, deadline: Date.now() + 90000, geminiWaitsMs: [1] });
+    assert.equal(r.source, 'Gemini', 'second Gemini pass saves the slot');
+    assert.deepEqual(calls, ['lite', 'lite', 'lite', '3.6', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free', 'lite']);
+    assert.ok(!getLastAIRunDiagnostics().calls.some(c => String(c.mode).startsWith('repair')), 'stub never goes to validator repair');
+    assert.ok(getLastAIRunDiagnostics().calls.some(c => c.mode === 'retry 2' && c.outcome === 'success'), 'rescue pass recorded');
   } finally { globalThis.fetch = realFetch; }
 });
