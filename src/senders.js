@@ -2,7 +2,7 @@
 import { COINS, ALERT_PRESETS, VERSION } from './config.js';
 import { fmt, esc } from './utils.js';
 import { getCoins, getGlobal, getTrending, getFearGreed, getTopGainersLosers, getMarketChart, getBinanceFutures, calculateEmotionState } from './data.js';
-import { getAIAnalysis, getLastAIFailureReasons, getLastAIRateLimitedSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded } from './ai.js';
+import { getAIAnalysis, getLastAIFailureReasons, getLastAIRateLimitedSources, getLastAIValidation, getLastAIRunDiagnostics, aiDiagnosticsDetails, buildAIPrompt, buildFlagshipPrompt, buildFlashPrompt, validateFlagship, validateGrounded, scrubUngrounded } from './ai.js';
 import { buildPrice, buildVolume, buildDaily, buildTrending, buildFng, buildAIAnalysis, buildAlert, buildFutures, buildMovers, buildFlagshipClassic, buildBriefClassic, buildFlashClassic, buildWeeklyClassic, buildMacroCalendarClassic } from './posts.js';
 import { sendMessage, sendRich, sendPoll, sendChannelStickerDetailed, tgMethod } from './telegram.js';
 import { dedupSend, recordProductRun, DEDUP_SKIPPED, sendOutcome, getConfig, getSnapshot, storeSnapshot, getMarketState, putMarketState, kvGetJSON, kvPutJSON } from './store.js';
@@ -279,7 +279,12 @@ function bundleValidateDraft(today, yesterday, emotion) {
       ...(today.trending || []).map((x) => x.item?.market_cap_rank)] };
   return (text) => {
     const g = validateGrounded(String(text).replace(/\/100\b/g, ''), state);
-    return { ok: g.ok, truncated: false, errors: g.ok ? [] : [`ungrounded numbers: [${g.bad.slice(0, 5).join(', ')}]`] };
+    if (g.ok) return { ok: true, truncated: false, errors: [] };
+    // Dec 26 03:30 bundle: sole defect [51], repairs repeated it. Delete
+    // the figure deterministically; accept only a clean re-validation.
+    const scrubbed = scrubUngrounded(String(text), state);
+    if (scrubbed && validateGrounded(scrubbed.replace(/\/100\b/g, ''), state).ok) return { ok: true, truncated: false, errors: [], text: scrubbed };
+    return { ok: false, truncated: false, errors: [`ungrounded numbers: [${g.bad.slice(0, 5).join(', ')}]`] };
   };
 }
 
@@ -476,7 +481,7 @@ async function sendChannelFlagship(env, shared = null, run = makeRunContext('fla
     const validateDraft = (text) => {
       const v = validateFlagship(text, s, lang);
       const truncated = !text.includes(terminalMarker) && !v.errors.some((e) => e.includes('ungrounded') || e.includes('typo'));
-      return { ok: v.ok, truncated, errors: v.errors };
+      return { ok: v.ok, truncated, errors: v.errors, ...(v.text ? { text: v.text } : {}) };
     };
     // v6.1.23: ONE shared 120s budget for attempt 1 + retry. Nov 21: attempt
     // 1 burned ~90s, the retry took a fresh 90s, and the tick died past 3
@@ -701,7 +706,8 @@ async function checkMacroEvents(env, shared = null, run = makeRunContext('macro 
       for (const src of getLastAIRateLimitedSources()) flashSkipReasons[src] = 'HTTP 429 earlier this tick';
       if (aiResult?.source !== 'Gemini' && getLastAIFailureReasons().some((r) => /gemini.*HTTP 503/i.test(r))) flashSkipReasons.Gemini = 'HTTP 503 earlier this tick';
       let aiText = aiResult?.text ?? null;
-      const grounded = aiText ? validateGrounded(aiText, s, [e]) : null;
+      let grounded = aiText ? validateGrounded(aiText, s, [e]) : null;
+      if (aiText && !grounded.ok) { const scrubbed = scrubUngrounded(aiText, s, [e]); if (scrubbed && validateGrounded(scrubbed, s, [e]).ok) { aiText = scrubbed; grounded = { ok: true, bad: [] }; } }
       if (aiText && !grounded.ok) aiText = null;
       if (!aiText) await notifyAdmin(env, formatAdminReport({ title: 'Event flash AI unavailable', run: flashRun, outcome: 'partial; deterministic channel post continues', details: [...(grounded?.bad?.length ? [`validation error: ungrounded numbers [${grounded.bad.join(', ')}]`, `rejected draft source: ${aiResult?.source || 'unknown'}; length: ${aiResult.text.length} chars`] : []), ...aiDiagnosticsDetails(getLastAIRunDiagnostics(), 'AI')] }));
       if (!aiText) {

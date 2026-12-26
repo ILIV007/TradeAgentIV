@@ -106,12 +106,12 @@ function finishAICall(call, outcome, detail = '', errors = []) {
 const copyCall = (c) => c ? { ...c, errors: [...(c.errors || [])] } : null;
 const withAICalls = (result) => ({ ...result, calls: (lastAIRun?.calls || []).map(copyCall), winningCall: copyCall(lastWinningCall) });
 function checkDraft(text, validateDraft, label, source, note) {
-  if (!validateDraft) return true;
+  if (!validateDraft) return text;
   const v = validateDraft(text);
-  if (v.ok) return true;
+  if (v.ok) return v.text || text;
   lastAIValidation = { errors: v.errors || [], draft: text, truncated: !!v.truncated, source };
   note(`${label}: invalid draft (${(v.errors || [])[0] || 'validation failed'})`);
-  return false;
+  return null;
 }
 // Test-only: drop the geo-block memo. It is module-level and lives for the
 // whole test process — without this, a test that needs Gemini after the
@@ -248,7 +248,7 @@ function joinPartial(head, tail) {
 
 async function finishDraft(name, text, validateDraft, complete, source, note = noteAIFailure) {
   const chk = validateDraft(text);
-  if (chk.ok) return text.trim();
+  if (chk.ok) return (chk.text || text).trim();
   if (!chk.truncated) {
     note(`${name}: invalid draft (${(chk.errors || [])[0] || 'validation failed'})`);
     // The chain rejected this draft — keep it for the caller's failure
@@ -267,7 +267,7 @@ async function finishDraft(name, text, validateDraft, complete, source, note = n
   }
   const joined = joinPartial(text, cont);
   const joinedChk = validateDraft(joined);
-  if (joinedChk.ok) return joined;
+  if (joinedChk.ok) return joinedChk.text || joined;
   note(`${name}: truncated draft, completion did not validate`);
   lastAIValidation = { errors: joinedChk.errors || [], draft: text, truncated: true, source: source || name };
   return null;
@@ -366,7 +366,8 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
     }
 
     if (isValidAIResponse(text)) {
-      if (!checkDraft(text, opts.validateDraft, label, 'Gemini', note)) {
+      const checked = checkDraft(text, opts.validateDraft, label, 'Gemini', note);
+      if (!checked) {
         lastGeminiOutcome = { kind: 'invalid', errors: lastAIValidation?.errors || [], draft: text };
         finishAICall(call, 'invalid', 'validation failed', lastGeminiOutcome.errors);
         return null;
@@ -374,7 +375,7 @@ async function tryGeminiDirect(env, prompt, modelUrl, name, raw = false, opts = 
       console.log(`[AI] ${name} SUCCESS, length:`, text.length);
       await closeCircuit(env, name);
       finishAICall(call, 'success', `${text.trim().length} chars`);
-      return cleanMarkdown(text.trim());
+      return cleanMarkdown(checked.trim());
     }
 
     console.log(`[AI] ${name} returned empty/invalid text:`, text ? `"${text.slice(0, 50)}..."` : 'null');
@@ -621,7 +622,7 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
       const errText = await res.text().catch(() => '');
       throw new Error(httpError(res.status, errText));
     }
-    const { text, error, finish } = extractChatText(await res.json());
+    let { text, error, finish } = extractChatText(await res.json());
     if (error) throw new Error(error);
     if (raw ? isRawDraftUsable(text) : isValidAIResponse(text)) {
       // Raw mode: a non-empty draft passes, but a finish_reason of 'length'
@@ -642,7 +643,9 @@ async function tryGroq(env, prompt, raw, timeoutMs, opts = {}) {
         finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []);
         return null;
       }
-      if (!checkDraft(text, opts.validateDraft, 'emergency Groq llama-3.3-70b-versatile', 'Groq', note)) { finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []); return null; }
+      const checked = checkDraft(text, opts.validateDraft, 'emergency Groq llama-3.3-70b-versatile', 'Groq', note);
+      if (!checked) { finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []); return null; }
+      text = checked;
       console.log('[AI] Groq SUCCESS, length:', text.length);
       finishAICall(call, 'success', `${text.length} chars`);
       return text;
@@ -721,7 +724,7 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
       }
 
       const data = await res.json();
-      const { text, error, finish } = extractChatText(data);
+      let { text, error, finish } = extractChatText(data);
       if (error) {
         console.log(`[AI] ${model} provider error: ${error}`);
         note(`${label}: ${shortErr(error)}`);
@@ -752,7 +755,9 @@ async function tryOpenRouter(env, prompt, models, raw, promptHash, deadline, ski
           finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []);
           continue;
         }
-        if (!checkDraft(text, validateDraft, label, getShortModelName(model), note)) { finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []); continue; }
+        const checked = checkDraft(text, validateDraft, label, getShortModelName(model), note);
+        if (!checked) { finishAICall(call, 'invalid', 'validation failed', lastAIValidation?.errors || []); continue; }
+        text = checked;
         const result = { text: raw ? text.trim() : cleanMarkdown(text.trim()), source: getShortModelName(model) };
         if (!raw) await setAICache(env, promptHash, result);
         await setConfig(env, 'last_ai_provider', getShortModelName(model));
@@ -924,7 +929,7 @@ ${y.fearGreed != null ? `Fear & Greed: ${y.fearGreed}/100` : ''}
 Write the analysis now.`;
 }
 
-export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIRateLimitedSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock, fallbackShare };
+export { getAIAnalysis, getLastAIFailureReasons, getLastAIRunDiagnostics, aiDiagnosticsDetails, getLastAIFailedSources, getLastAITimedOutSources, getLastAIRateLimitedSources, getLastAIValidation, testGeminiConnection, buildAIPrompt, isValidAIResponse, isRawDraftUsable, stateDigest, buildFlagshipPrompt, buildFlashPrompt, numericCorpus, extractNumbers, validateGrounded, scrubUngrounded, parseFlagship, validateFlagship, __resetGeminiGeoBlock, fallbackShare };
 
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 // v6 AI PRODUCTS — prompts + grounding/structure validation (§3)
@@ -1196,6 +1201,44 @@ function validateGrounded(text, s, extra = []) {
   return { ok: bad.length === 0, bad };
 }
 
+// Dec 25 13:00 flagship + Dec 26 03:30 bundle: the ONLY defect was one
+// bare ungrounded figure ([28] beside a grounded $282M headline, [51]
+// beside $1.84T), and every repair round repeated it verbatim — the slot
+// died while fallbacks capped/404/429'd. The repair instruction was
+// always "delete the number"; do that deterministically instead of
+// asking the model again. The validator is not weakened: the figure is
+// removed whole (with its $/%/scale suffix) and the scrubbed draft must
+// re-validate clean before anything accepts it.
+function scrubUngrounded(text, s, extra = []) {
+  const corpus = numericCorpus(s, extra);
+  for (const n of (s.news || []).slice(0, SHOWN_HEADLINES)) for (const x of extractNumbers(n.title || '')) corpus.push(x);
+  // Mask spans extractNumbers ignores (dates/times/durations/markers) so
+  // a bad value that coincides with a date part never mangles the date.
+  const masks = [];
+  const masked = String(text).replace(/\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2})?Z?)?|\d{1,2}:\d{2}|===?[A-Z:]+===|\b\d+(?:\s+|-)?(?:h|hr|hrs|hours?|d|days?|w|weeks?|mins?|minutes?)\b/gi,
+    (m) => { masks.push(m); return `\u0001${String(masks.length - 1).split('').map((d) => 'abcdefghij'[d]).join('')}\u0002`; });
+  const scale = { k: 1e3, thousand: 1e3, m: 1e6, million: 1e6, b: 1e9, billion: 1e9, t: 1e12, trillion: 1e12, 'هزار': 1e3, 'میلیون': 1e6, 'میلیارد': 1e9, 'تریلیون': 1e12 };
+  let removed = 0;
+  const scrubbed = masked.replace(/\$?\s?([0-9۰-۹٠-٩]{1,3}(?:,[0-9۰-۹٠-٩]{3})+(?:\.[0-9۰-۹٠-٩]+)?|[0-9۰-۹٠-٩]+(?:\.[0-9۰-۹٠-٩]+)?)(?:\s?([kKmMbBtT](?![A-Za-z])|thousand|million|billion|trillion|هزار|میلیون|میلیارد|تریلیون))?(?:\s?(%|٪))?/gi,
+    (m, num, suf) => {
+      let n = parseFloat(normDigits(num).replace(/,/g, ''));
+      if (suf) n *= scale[suf.toLowerCase()];
+      if (isGrounded(n, corpus)) return m;
+      removed++;
+      return '';
+    });
+  if (!removed) return null;
+  const cleaned = scrubbed
+    .replace(/\(\s*\)/g, '')
+    .replace(/\$\s*(?=[.,;:!?)\]\n]|$)/g, '')
+    .replace(/\b(?:at|to|of|by|near|above|below|در|به|از|تا)\s+([.!?،؛])/gi, '$1')
+    .replace(/[ \t]+([.,;:!?%٪،؛])/g, '$1')
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\u0001([a-j]+)\u0002/g, (_, i) => masks[Number(i.split('').map((c) => 'abcdefghij'.indexOf(c)).join(''))]);
+  return cleaned;
+}
+
 // ── Flagship structure ──────────────────────────────────────────────
 const FLAGSHIP_SECTIONS = ['VERDICT', 'OVERVIEW', 'DRIVERS', 'SCENARIOS', 'WATCH', 'PERSIAN'];
 
@@ -1305,7 +1348,7 @@ function presentPriceErrors(p, cur) {
   return [...new Set(errors)];
 }
 
-function validateFlagship(text, s, lang = 'en') {
+function validateFlagship(text, s, lang = 'en', _scrubbed = false) {
   const errors = [];
   // Dec 2 21:00: the Persian summary printed «اتریش» (Austria) — a typo
   // no reader can parse as a market term. Reject the draft, don't ship it.
@@ -1396,5 +1439,15 @@ function validateFlagship(text, s, lang = 'en') {
   // when it was the ONE bad VALUE (the F&G threshold 50). Brackets keep a
   // value from ever being misread as a count again.
   if (!g.ok) errors.push(`ungrounded numbers: [${g.bad.slice(0, 5).join(', ')}]`);
+  // Sole defect is ungrounded figure(s): delete them deterministically
+  // (scrubUngrounded) and accept only if the scrubbed draft re-validates
+  // fully clean — Dec 25/26 repairs repeated [28]/[51] until the slot died.
+  if (!_scrubbed && errors.length === 1 && errors[0].startsWith('ungrounded numbers')) {
+    const scrubbed = scrubUngrounded(text, s);
+    if (scrubbed) {
+      const v = validateFlagship(scrubbed, s, lang, true);
+      if (v.ok) return { ...v, text: scrubbed };
+    }
+  }
   return { ok: errors.length === 0, errors, parsed: p };
 }

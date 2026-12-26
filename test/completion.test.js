@@ -151,7 +151,7 @@ test('v6.1.34 flagship history records validated and send_failed', async () => {
     await assert.rejects(()=>sendChannelFlagship(env,state()));
     const runs=JSON.parse(await store.get('flagship:runs'));
     assert.deepEqual(runs.map(r=>r.outcome),['validated','send_failed']);
-    assert.equal(runs[1].version,'6.1.44'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
+    assert.equal(runs[1].version,'6.1.45'); assert.equal(runs[1].attempts[0].calls[0].model,'gemini-3.5-flash-lite');
   } finally { globalThis.fetch=old; }
 });
 
@@ -269,4 +269,28 @@ test('v6.1.41 flagship retry: timeout/truncated stay eligible, 429 remembered, d
     assert.equal(d.attempts.length,2); assert.ok(JSON.stringify(d).includes('HTTP 429 in attempt 1'));
     assert.ok(!JSON.stringify(d.attempts[1]).includes('produced the rejected draft'));
   } finally { globalThis.fetch=old; }
+});
+
+test('v6.1.45 ungrounded-only draft: figure deleted deterministically, re-validates clean', async () => {
+  const { validateFlagship, validateGrounded, scrubUngrounded } = await import('../src/ai.js');
+  // Dec 25 13:00 flagship: grounded $282M headline, bare [28] repeated by
+  // every repair round until the slot died.
+  const s = state();
+  s.news = [{ title: 'Bitcoin ETFs draw $282M on Christmas Eve, reversing weekly outflows', src: 'X', ts: Date.now() - 3600000 }];
+  const bad = draft.replace('1. Quiet spot flows — participation stayed light across the majors','1. ETF inflows — spot demand returned across the majors').replace('Bitcoin is range-bound at $47,610 with a calm tape.',
+    'Bitcoin ETFs draw $282M on Christmas Eve, reversing outflows over 28 sessions while the market remains in a RANGE.');
+  const v = validateFlagship(bad, s);
+  assert.ok(v.ok, v.errors.join('; '));
+  assert.ok(v.text.includes('$282M') && !/\b28\b/.test(v.text), v.text.split('\n')[1]);
+  // Dec 26 03:30 bundle: grounded $1.84T, bare [51].
+  const bs = { prices: [], global: { marketCap: 1.84e12, volume24h: 5e10, btcDominance: 57.2 }, fearGreed: { now: 40, yday: 38 }, derivatives: {}, news: [], macro: null };
+  const bundle = 'Market Overview — Total Market Cap at $1.84T and dominance near 51 today.';
+  assert.deepEqual(validateGrounded(bundle, bs).bad, [51]);
+  const scrubbed = scrubUngrounded(bundle, bs);
+  assert.ok(scrubbed.includes('$1.84T') && !/\b51\b/.test(scrubbed) && validateGrounded(scrubbed, bs).ok, scrubbed);
+  // Grounded figures are never touched; nothing to scrub returns null.
+  assert.equal(scrubUngrounded('BTC at $47,610, fear at 40', s), null);
+  // A second structural defect still rejects — scrub never masks it.
+  const structural = validateFlagship(bad.replace('===WATCH===', '===WATCHX==='), s);
+  assert.ok(!structural.ok && structural.errors.some((e) => e.includes('WATCH')), structural.errors.join('; '));
 });
