@@ -703,7 +703,7 @@ test('v6.1.3 legacy AI: total provider failure notifies admin with per-provider 
     const notify = tg.find((b) => String(b.chat_id) === '999');
     assert.ok(notify, 'admin notify sent');
     assert.ok(notify.text.includes('<b>AI analysis failed</b>'), notify.text);
-    assert.ok(notify.text.includes('version: v6.1.44') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
+    assert.ok(notify.text.includes('version: v6.1.45') && notify.text.includes('job: bundle AI analysis') && notify.text.includes('scheduled cron (0 */8 * * *)') && notify.text.includes('2026-12-12 11:30:00 Asia/Tehran') && notify.text.includes('outcome: no channel post'), notify.text);
     assert.ok(!seenUrls.some((u) => u.includes('gemini-3.8-flash')), 'v6.1.6: 3.8 removed from the chain, never requested');
     assert.ok(notify.text.includes('• Google gemini-3.6-flash initial: circuit open'), notify.text);
     assert.ok(notify.text.includes('• Google gemini-3.5-flash-lite #1 initial: invalid response (too short'), notify.text);
@@ -2327,7 +2327,7 @@ test('v6.1.32 Gemini-first: 503 retries Google, invalid drafts get exact repair,
   const { getAIAnalysis, validateFlagship, getLastAIFailureReasons, __resetGeminiGeoBlock } = await import('../src/ai.js');
   __resetGeminiGeoBlock();
   const s = v6State();
-  const validateDraft = (text) => { const v = validateFlagship(text, s); return { ok: v.ok, truncated: false, errors: v.errors }; };
+  const validateDraft = (text) => { const v = validateFlagship(text, s); return { ok: v.ok, truncated: false, errors: v.errors, ...(v.text ? { text: v.text } : {}) }; };
   const realFetch = globalThis.fetch;
   const run = async (handler, opts = {}) => {
     const calls = []; let aiRuns = 0;
@@ -2349,12 +2349,14 @@ test('v6.1.32 Gemini-first: 503 retries Google, invalid drafts get exact repair,
     n = 0;
     x = await run(() => geminiRes(++n === 1 ? 'x'.repeat(68) : flagshipDraft));
     assert.equal(x.r.source, 'Gemini');
-    const bad = flagshipDraft.replace('ISM Manufacturing PMI lands today;', 'ISM Manufacturing PMI lands today near invented $64,250 support;'); n = 0; repair = '';
-    x = await run((u, o) => { n++; if (n === 2) repair = JSON.parse(o.body).contents[0].parts[0].text; return geminiRes(n === 1 ? bad : flagshipDraft); });
-    assert.equal(x.r.source, 'Gemini'); assert.ok(repair.includes('ungrounded numbers'));
-    // Persistent ungrounded output still rejects when the emergency net is down.
+    // v6.1.45: ungrounded-only draft — figure deleted deterministically on
+    // the first call, no repair round burned (Dec 25/26 repairs repeated it).
+    const bad = flagshipDraft.replace('ISM Manufacturing PMI lands today;', 'ISM Manufacturing PMI lands today near invented $64,250 support;'); n = 0;
+    x = await run(() => geminiRes(++n === 1 ? bad : flagshipDraft));
+    assert.equal(x.r.source, 'Gemini'); assert.equal(n, 1); assert.ok(!x.r.text.includes('64,250'), x.r.text);
+    // Persistent ungrounded output is scrubbed the same way, never shipped raw.
     x = await run((u) => u.includes('generativelanguage') ? geminiRes(bad) : httpRes(503, { error: { message: 'down' } }));
-    assert.equal(x.r, null);
+    assert.ok(x.r && !x.r.text.includes('64,250'));
     // Emergency OpenRouter only after Flash-Lite retries + Gemini 3.6.
     const order = [];
     x = await run((u, o) => {

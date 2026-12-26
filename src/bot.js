@@ -91,7 +91,7 @@ async function handlePVFlagship(chatId, userId, env) {
     const lang = await getLang(env);
     const s = await getFreshState(env);
     const terminal = lang === 'fa' ? '===WATCH===' : '===PERSIAN===';
-    const validateDraft = (text) => { const v = validateFlagship(text, s, lang); return { ok: v.ok, truncated: !text.includes(terminal) && !v.errors.some((e) => e.includes('ungrounded') || e.includes('typo')), errors: v.errors }; };
+    const validateDraft = (text) => { const v = validateFlagship(text, s, lang); return { ok: v.ok, truncated: !text.includes(terminal) && !v.errors.some((e) => e.includes('ungrounded') || e.includes('typo')), errors: v.errors, ...(v.text ? { text: v.text } : {}) }; };
     const result = await getAIAnalysis(env, buildFlagshipPrompt(s, lang), { raw: true, validateDraft });
     const text = result?.text ?? null;
     const v = text ? validateFlagship(text, s, lang) : null;

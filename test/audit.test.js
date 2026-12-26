@@ -114,7 +114,7 @@ test('v6.1.35 audit cron: dead prices do not kill macro or trending', async () =
   } finally { globalThis.fetch=old; Date.now=oldNow; }
 });
 
-test('v6.1.35 audit custom AI: short raw answer, grounded with repair', async () => {
+test('v6.1.45 audit custom AI: short raw answer, ungrounded figure scrubbed without repair', async () => {
   const { sendChannelAI } = await import('../src/senders.js');
   const { BINANCE_MAP } = await import('../src/config.js');
   const { __resetCgDerivCache } = await import('../src/data.js'); __resetCgDerivCache();
@@ -132,7 +132,7 @@ test('v6.1.35 audit custom AI: short raw answer, grounded with repair', async ()
   try {
     const env={TELEGRAM_BOT_TOKEN:'t',TELEGRAM_CHANNEL_ID:'-1',ADMIN_ID:'9',GEMINI_API_KEY:'g',ALERTS_KV:kv()};
     const sent=await sendChannelAI(env,'Write one short market note.');
-    assert.ok(sent?.result?.message_id); assert.equal(gemini,2);
+    assert.ok(sent?.result?.message_id); assert.equal(gemini,1);
     assert.ok(!JSON.stringify(tg).includes('999,999'));
   } finally { globalThis.fetch=old; __resetCgDerivCache(); }
 });
