@@ -574,13 +574,20 @@ async function getAIAnalysis(env, prompt, opts = {}) {
     if (lastGeminiOutcome?.kind === 'rate-limited') googleRateLimited = true;
     if (text) return await geminiResult(text);
   }
-  const freeCap = fallbackShare(remain(), 20000, 0.6);
+  const freeCap = fallbackShare(remain(), geminiEligible ? 12000 : 20000, 0.6);
   const orFree = await tryOpenRouter(env, prompt, ['openrouter/free'], raw, promptHash, deadline, skip, opts.validateDraft, chainSignal, [freeCap], Math.max(0, remain() - freeCap), 'initial', skipReasons);
   if (orFree) return doneChain(orFree);
   // The capped free router left a slice: one last Gemini attempt beats
   // dying with budget unspent when Google's failure was transient.
   if (geminiEligible && !googleRateLimited && remain() > 6000) {
-    const text = await callGemini(prompt, GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite final pass', { mode: 'retry 3', capMs: 18000, reserveMs: 0 });
+    // Dec 30 19:30 bundle: final pass returned only 2 sections with 12s
+    // left, but had no repair path. Cap it when a repair slice remains;
+    // an incomplete/invalid draft then gets that slice, validator intact.
+    const reserveMs = remain() > 24000 ? 12000 : 0;
+    let text = await callGemini(prompt, GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite final pass', { mode: 'retry 3', capMs: reserveMs ? 12000 : 18000, reserveMs });
+    if (!text && lastGeminiOutcome?.kind === 'invalid' && !degenerate(lastGeminiOutcome) && remain() > 6000) {
+      text = await callGemini(buildRepairPrompt(prompt, lastGeminiOutcome), GEMINI_URL, 'gemini-3.5-flash-lite', 'Google gemini-3.5-flash-lite final pass repair 1', { mode: 'repair 1', capMs: remain(), reserveMs: 0 });
+    }
     if (text) return await geminiResult(text);
   }
   console.log('[AI] All AI sources failed');

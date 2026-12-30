@@ -3,6 +3,12 @@
 All notable changes to TradeAgent IV are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [6.1.46] — 2026-12-30
+
+### Fixed — bundle final-pass repair
+
+Dec 30 19:30 bundle: Gemini 503/time caps and emergency failures left the final Gemini pass to return only 2 sections with 12s unspent and no repair path. The free router is capped tighter when Gemini rescue is eligible, the final pass reserves a repair slice when budget allows, and an invalid/incomplete final draft gets one exact validator repair. Validator, chain order and cron patterns unchanged.
+
 ## [6.1.43] — 2026-12-21
 
 ### Fixed — bundle AI budget: capped emergency models, Gemini second pass
