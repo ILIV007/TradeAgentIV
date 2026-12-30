@@ -9,7 +9,7 @@ const slot = Date.parse('2026-12-12T08:00:00.000Z');
 test('scheduled bundle and cron reports carry exact Tehran/UTC time, duration and version', () => {
   const run = makeRunContext('bundle AI analysis', { trigger: 'scheduled', cron: '0 */8 * * *', scheduledTs: slot, startedTs: slot + 2000 });
   const text = formatAdminReport({ title: '[CRON] bundle AI analysis failed', run, outcome: 'no channel post', finishedTs: slot + 92000, details: ['error: <b>bad</b> & broken'] });
-  assert.match(text, /version: v6\.1\.45/);
+  assert.match(text, /version: v6\.1\.46/);
   assert.match(text, /trigger: scheduled cron \(0 \*\/8 \* \* \*\)/);
   assert.match(text, /scheduled slot: 2026-12-12 11:30:00 Asia\/Tehran \(2026-12-12T08:00:00\.000Z\)/);
   assert.match(text, /started: 2026-12-12 11:30:02 Asia\/Tehran/);
@@ -162,5 +162,33 @@ test('v6.1.45 bundle: too-short stub gets fresh retry not repair, rescue pass sa
     assert.deepEqual(calls, ['lite', 'lite', 'lite', '3.6', 'nvidia/nemotron-3-ultra-550b-a55b:free', 'google/gemma-4-31b-it:free', 'lite']);
     assert.ok(!getLastAIRunDiagnostics().calls.some(c => String(c.mode).startsWith('repair')), 'stub never goes to validator repair');
     assert.ok(getLastAIRunDiagnostics().calls.some(c => c.mode === 'retry 2' && c.outcome === 'success'), 'rescue pass recorded');
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test('v6.1.46 bundle: final-pass 2-section draft gets repair slice', async () => {
+  const realFetch = globalThis.fetch, calls = [];
+  let lite = 0;
+  const ok = (text) => ({ ok: true, status: 200, json: async () => ({ candidates: [{ content: { parts: [{ text }] }, finishReason: 'STOP' }] }), text: async () => '' });
+  const valid = '<b>Market Overview</b> Calm tape with patient traders and steady liquidity across majors today. '.repeat(3)
+    + '\n<b>Bullish Factors</b> Demand holds.\n<b>Conclusion</b> Stay patient.\n---PERSIAN---\n• نتیجه روشن است';
+  globalThis.fetch = async (url, o = {}) => { const u = String(url);
+    if (u.includes('generativelanguage')) {
+      if (u.includes('3.6')) { calls.push('3.6'); throw new Error('Aborted (time cap)'); }
+      calls.push('lite'); lite++;
+      const body = JSON.parse(o.body).contents[0].parts[0].text;
+      if (body.includes('REPAIR, DO NOT START')) return ok(valid);
+      if (lite === 1) return { ok: false, status: 503, text: async () => 'high demand' };
+      if (lite <= 3) throw new Error('Aborted (time cap)'); // retry + second pass
+      return ok('<b>Market Overview</b> ' + 'Calm defensive tape persists while traders wait. '.repeat(8) + '\n<b>Bullish Factors</b> Demand holds.');
+    }
+    const model = JSON.parse(o.body).model; calls.push(model);
+    if (model.includes('gemma')) return { ok: false, status: 429, text: async () => 'rate limited' };
+    throw new Error('Aborted (time cap)');
+  };
+  try {
+    const r = await getAIAnalysis({ GEMINI_API_KEY: 'g', OPENROUTER_API_KEY: 'o' }, 'p', { deadline: Date.now() + 90000, geminiWaitsMs: [1] });
+    assert.equal(r.source, 'Gemini');
+    assert.ok(r.text.includes('<b>Conclusion</b>'), 'repair returns complete sections');
+    assert.ok(getLastAIRunDiagnostics().calls.some(c => c.mode === 'repair 1' && c.outcome === 'success'));
   } finally { globalThis.fetch = realFetch; }
 });
